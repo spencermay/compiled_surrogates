@@ -58,10 +58,13 @@ class CandidateResult:
     """Per-size validation errors and (when the trend supports it) a
     fitted power law, for cost-to-target forecasts. None when the
     learning-curve sweep was not requested."""
-    domain_bounds: dict[str, tuple[float, float]] | None = None
-    """The declared Box bounds this candidate was prepared with, if any.
+    domain_spec: dict[str, list[tuple[float, float]]] | None = None
+    """The declared Box per-component bounds this candidate was prepared
+    with, if any (each name -> list of (low, high), length 1 for scalars).
     When present, activation uses a box eligibility region instead of the
     implicit union-of-balls region."""
+    domain_vectors: tuple[str, ...] = ()
+    """Names in ``domain_spec`` declared as vectors."""
 
     @property
     def ok(self) -> bool:

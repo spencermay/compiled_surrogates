@@ -225,26 +225,27 @@ class SurrogateFunction:
     def _split_args(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        """Return the varying positional args and keyword args for a call.
+        """Return the varying inputs as signature-ordered positional args.
 
-        Binds the call to the signature, drops the declared context
-        parameters, and returns the remaining varying inputs. Positional
-        varying inputs keep their order; the rest become keyword inputs.
+        Binds the call to the signature, drops any declared context
+        parameters, and returns the remaining varying inputs as positional
+        values in signature order (keyword part always empty). Canonical
+        ordering is essential: it makes the cache key and the feature-row
+        layout independent of how the call was written (positional vs.
+        keyword) and of alphabetical kwarg ordering, so ``f(1, 2)``,
+        ``f(x=1, y=2)``, and a sampled all-keyword call all key and
+        featurize identically.
         """
-        if not self.context_params:
-            return args, kwargs
         bound = self._signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        varying = {
-            name: value
-            for name, value in bound.arguments.items()
-            if name not in self.context_params
-        }
-        # Preserve positional order from the signature for stability.
         ordered = [
-            varying[name]
-            for name in self._signature.parameters
-            if name in varying
+            value
+            for name, value in (
+                (n, bound.arguments[n])
+                for n in self._signature.parameters
+                if n in bound.arguments
+            )
+            if name not in self.context_params
         ]
         return tuple(ordered), {}
 
@@ -476,7 +477,10 @@ class SurrogateFunction:
             )
             if cand.ok:
                 if domain is not None:
-                    cand.domain_bounds = dict(domain.bounds)
+                    cand.domain_spec = {
+                        k: list(v) for k, v in domain.specs.items()
+                    }
+                    cand.domain_vectors = tuple(sorted(domain.vectors))
                 cand.break_even = self._candidate_break_even(
                     cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval
                 )
@@ -531,11 +535,14 @@ class SurrogateFunction:
     # -- active sampling --------------------------------------------------
 
     def _validate_domain(self, domain: "Box") -> None:
-        """Check the Box names real varying scalar parameters.
+        """Check the Box names the varying parameters and covers them all.
 
-        This first cut samples scalar varying parameters only: every Box
-        name must be a varying parameter, and every varying parameter must
-        be covered by the Box, so a sampled point fully specifies a call.
+        Each varying parameter (scalar or vector) must appear in the Box,
+        and the Box must name nothing else, so a sampled point fully and
+        unambiguously specifies a call. A vector parameter is declared as
+        a list of per-component bounds; its component count is checked
+        against the actual calls in ``_check_domain_dimension`` after the
+        first sampled evaluation.
         """
         varying = set(self._varying_names)
         box_names = set(domain.names)
@@ -550,8 +557,24 @@ class SurrogateFunction:
         if missing:
             raise ValueError(
                 f"domain must bound every varying parameter; missing "
-                f"{sorted(missing)} (vector-valued inputs are not yet "
-                "supported for sampling)"
+                f"{sorted(missing)}"
+            )
+
+    def _check_domain_dimension(
+        self, domain: "Box", first_feature_width: int
+    ) -> None:
+        """Confirm the Box's total dimension matches the real feature row.
+
+        The Box's declared dimension (sum of component counts) must equal
+        the width of the feature row a real call produces. A mismatch means
+        a vector parameter's declared component count is wrong (or a scalar
+        was declared for a vector input, or vice versa).
+        """
+        if domain.ndim != first_feature_width:
+            raise ValueError(
+                f"domain declares {domain.ndim} total dimension(s) but calls "
+                f"produce a feature row of width {first_feature_width}; check "
+                "each vector parameter's component count"
             )
 
     def _active_sample(
@@ -586,6 +609,7 @@ class SurrogateFunction:
             else None
         )
         n_done = 0
+        checked_dimension = False
         for pt in points:
             if deadline is not None and time.perf_counter() >= deadline:
                 break
@@ -595,6 +619,10 @@ class SurrogateFunction:
             cost_s = time.perf_counter() - t0
 
             varying_args, varying_kwargs = self._split_args((), call_kwargs)
+            if not checked_dimension:
+                width = feature_row(varying_args, varying_kwargs).shape[0]
+                self._check_domain_dimension(domain, width)
+                checked_dimension = True
             key = call_key(varying_args, varying_kwargs)
             self.stats.exact_evals += 1
             self.stats.exact_cost_s += cost_s
@@ -774,14 +802,14 @@ class SurrogateFunction:
         implicit union-of-balls region around its training features. The
         box columns follow the varying-parameter feature-row order.
         """
-        if cand.domain_bounds:
-            lo = np.array(
-                [cand.domain_bounds[name][0] for name in self._varying_names]
-            )
-            hi = np.array(
-                [cand.domain_bounds[name][1] for name in self._varying_names]
-            )
-            return BoxRegion(lo, hi)
+        if cand.domain_spec:
+            lo: list[float] = []
+            hi: list[float] = []
+            for name in self._varying_names:
+                for (a, b) in cand.domain_spec[name]:
+                    lo.append(a)
+                    hi.append(b)
+            return BoxRegion(np.array(lo), np.array(hi))
         return BallRegion(cand.train_X)
 
     def deactivate(self) -> None:
@@ -808,7 +836,10 @@ class SurrogateFunction:
             info["region_radius"] = region.radius
             info["region_points"] = region.n
         else:
-            info["domain_bounds"] = dict(a.candidate.domain_bounds or {})
+            info["domain_spec"] = {
+                k: list(v) for k, v in (a.candidate.domain_spec or {}).items()
+            }
+            info["domain_vectors"] = list(a.candidate.domain_vectors)
         return info
 
 

@@ -39,7 +39,43 @@ def test_box_sample_deterministic_with_seed():
     box = Box(x=(0.0, 1.0))
     a = box.sample(10, seed=3)
     b = box.sample(10, seed=3)
-    assert a == b
+    assert all(ai.keys() == bi.keys() for ai, bi in zip(a, b))
+    assert all(ai["x"] == bi["x"] for ai, bi in zip(a, b))
+
+
+def test_box_vector_parameter_dims_and_sampling():
+    box = Box(theta=[(-2.0, 2.0), (0.0, 1.0)], t=(5.0, 6.0))
+    assert box.is_vector("theta")
+    assert not box.is_vector("t")
+    assert box.n_components("theta") == 2
+    assert box.ndim == 3  # 2 + 1
+    pts = box.sample(20, seed=0)
+    for p in pts:
+        assert isinstance(p["theta"], np.ndarray)
+        assert p["theta"].shape == (2,)
+        assert -2.0 <= p["theta"][0] <= 2.0
+        assert 0.0 <= p["theta"][1] <= 1.0
+        assert isinstance(p["t"], float)
+        assert 5.0 <= p["t"] <= 6.0
+
+
+def test_box_vector_contains_point():
+    box = Box(theta=[(-1.0, 1.0), (0.0, 2.0)])
+    assert box.contains_point({"theta": [0.0, 1.0]})
+    assert not box.contains_point({"theta": [5.0, 1.0]})
+    assert not box.contains_point({"theta": [0.0]})  # wrong length
+
+
+def test_box_flat_bounds_follows_order():
+    box = Box(theta=[(-2.0, 2.0), (0.0, 1.0)], t=(5.0, 6.0))
+    lo, hi = box.flat_bounds(["theta", "t"])  # theta components first
+    assert lo.tolist() == [-2.0, 0.0, 5.0]
+    assert hi.tolist() == [2.0, 1.0, 6.0]
+
+
+def test_box_rejects_malformed_vector_spec():
+    with pytest.raises(ValueError):
+        Box(theta=[(-1.0, 1.0), (2.0, 1.0)])  # second pair low>=high
 
 
 # -- BoxRegion -------------------------------------------------------------

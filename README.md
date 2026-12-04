@@ -53,11 +53,17 @@ MVP complete (items 1–6):
   sampling cost. Enables cold starts with no prior usage. A declared
   domain also becomes the explicit (box) eligibility region at
   activation, and validation is then labeled "declared input domain".
-  First cut supports scalar varying parameters; vector-input sampling is
-  deferred.
+  Scalar and vector varying parameters are both supported: a scalar bound
+  is a `(low, high)` pair, a vector bound is a list of per-component pairs
+  (`Box(theta=[(-2,2),(0,1),(-5,5)], t=(0,10))`).
+
+Varying inputs are canonicalized to signature order, so a call's cache
+key and feature-row layout are independent of whether arguments are
+passed positionally or by keyword.
 
 Not yet implemented (next iterations): the Gaussian-process / MLP /
-neural models, and vector-valued varying-input sampling.
+neural models, and the automation layer (background preparation,
+automatic activation, `diagnose_surrogates`).
 
 ## Setup
 
