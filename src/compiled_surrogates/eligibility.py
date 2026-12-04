@@ -27,7 +27,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
-__all__ = ["BallRegion"]
+__all__ = ["BallRegion", "BoxRegion"]
 
 
 class BallRegion:
@@ -75,6 +75,33 @@ class BallRegion:
         Xs = (X - self._mean) / self._std
         nearest, _ = self._tree.query(Xs, k=1)
         return nearest <= self.radius
+
+    def contains_one(self, x: np.ndarray) -> bool:
+        return bool(self.contains(np.asarray(x, dtype=float).reshape(1, -1))[0])
+
+
+class BoxRegion:
+    """Eligibility as membership in a declared ``Box`` domain.
+
+    Used in place of ``BallRegion`` when a surrogate was prepared with an
+    explicit domain: an input is eligible iff every feature-row coordinate
+    lies within its parameter's bound. ``lo``/``hi`` are per-column bounds
+    laid out in the same order as the feature row (one column per scalar
+    varying parameter), so membership is a plain range check.
+    """
+
+    def __init__(self, lo: np.ndarray, hi: np.ndarray) -> None:
+        self.lo = np.asarray(lo, dtype=float)
+        self.hi = np.asarray(hi, dtype=float)
+        if self.lo.shape != self.hi.shape or self.lo.ndim != 1:
+            raise ValueError("lo and hi must be 1-D arrays of equal length")
+        self.n = 0  # no training points define this region; it is declared
+        self.radius = float("nan")  # not applicable to a box
+
+    def contains(self, X: np.ndarray) -> np.ndarray:
+        X = np.atleast_2d(np.asarray(X, dtype=float))
+        inside = (X >= self.lo) & (X <= self.hi)
+        return np.all(inside, axis=1)
 
     def contains_one(self, x: np.ndarray) -> bool:
         return bool(self.contains(np.asarray(x, dtype=float).reshape(1, -1))[0])

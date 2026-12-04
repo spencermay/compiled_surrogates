@@ -87,6 +87,11 @@ class Registry:
             "predict_time_s": cand.predict_time_s,
             "metrics": _metrics_to_json(cand.metrics),
             "break_even": _break_even_to_json(cand.break_even),
+            "domain_bounds": (
+                {k: list(v) for k, v in cand.domain_bounds.items()}
+                if cand.domain_bounds
+                else None
+            ),
         }
         tmp = d / "meta.json.tmp"
         tmp.write_text(json.dumps(meta, indent=2))
@@ -136,6 +141,11 @@ class Registry:
             output_shape=tuple(meta["output_shape"]),
             output_scalar=meta["output_scalar"],
             break_even=_break_even_from_json(meta.get("break_even")),
+            domain_bounds=(
+                {k: tuple(v) for k, v in meta["domain_bounds"].items()}
+                if meta.get("domain_bounds")
+                else None
+            ),
         )
 
     # -- delete -----------------------------------------------------------

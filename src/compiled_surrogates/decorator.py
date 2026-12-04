@@ -52,7 +52,8 @@ import numpy as np
 
 from .breakeven import BreakEven, compute_break_even
 from .cache import ExactCache
-from .eligibility import BallRegion
+from .domain import Box
+from .eligibility import BallRegion, BoxRegion
 from .features import feature_row, flatten, stack_rows
 from .keys import call_key, identity_digest
 from .learning_curve import fit_learning_curve
@@ -155,6 +156,16 @@ class SurrogateFunction:
         self.context = dict(context) if context else {}
         self.context_params = list(context_params) if context_params else []
         self._validate_context_params()
+        # Varying parameter names in feature-row order (signature order,
+        # context parameters removed). For scalar varying inputs this is a
+        # one-to-one map between parameter name and feature-row column,
+        # which is what a declared Box domain needs to reconstruct calls
+        # and to build a box eligibility region.
+        self._varying_names = [
+            name
+            for name in self._signature.parameters
+            if name not in self.context_params
+        ]
         self.immutable_io = immutable_io
         self.model_choice = model
         self.activation_mode = activation
@@ -326,6 +337,8 @@ class SurrogateFunction:
         *,
         context: dict[str, Any] | None = None,
         data_source: str = "observed",
+        domain: "Box | None" = None,
+        max_new_exact_calls: int = 0,
         models: list[str] | None = None,
         validation_fraction: float = 0.25,
         min_samples: int = 8,
@@ -335,42 +348,67 @@ class SurrogateFunction:
         learning_curve_repeats: int = 3,
         wall_time_budget_s: float | None = None,
     ) -> PreparationReport:
-        """Fit the portfolio on recorded observations and validate.
+        """Fit the portfolio on training data and validate on a held-out set.
 
-        Observed-only: builds the training/validation data from the
-        observation store, fits each candidate on a held-out split, and
-        measures RMSE, normalized RMSE, max error, and timings. It does
-        not activate anything; inspect the returned report and call
-        ``activate`` separately.
+        ``data_source`` selects where training data comes from:
+
+        * ``"observed"``  -- recorded observations only (no new calls).
+        * ``"sampled"``   -- only points drawn from ``domain`` and
+          evaluated now; this is the cold start, needing no prior usage.
+        * ``"observed+sampled"`` -- recorded observations augmented with
+          newly sampled points.
+
+        Active sampling draws up to ``max_new_exact_calls`` points from the
+        declared ``Box`` ``domain`` via a Latin hypercube design,
+        evaluates the exact function at each (recording them with
+        ``provenance="sampled"``), and stops early if ``wall_time_budget_s``
+        is exceeded. Its wall-clock cost is reported. New exact evaluations
+        thus require an explicit domain and budget, per the design brief;
+        sampling is skipped when neither is given.
+
+        When a ``domain`` is declared, validation error is reported as
+        measured across the declared input domain (sampled points are
+        drawn uniformly over it); otherwise it is measured on the observed
+        usage distribution. The two are labeled distinctly.
 
         ``persist`` (default True) writes each successfully fitted
-        candidate to the registry so a later process can activate it by id
-        without re-preparing. Failed candidates are never persisted.
+        candidate to the registry. ``learning_curve`` (default False) adds
+        the cost-to-target forecast sweep (see ``learning_curve.py``).
+        Preparation does not activate anything.
 
-        ``learning_curve`` (default False) additionally fits each
-        candidate on increasing subsets of the *existing* observations and
-        measures held-out error at each size, so the report can forecast
-        how many more samples a tighter error target would need. This
-        refits models repeatedly, so it is opt-in and bounded by
-        ``wall_time_budget_s`` (a wall-clock cap on the whole sweep; when
-        exceeded the sweep stops and classifies targets from whatever it
-        measured). It generates no new exact evaluations.
-
-        ``context`` may carry the live fixed-context objects for the
-        declared ``context_params``; in this observed-only iteration they
-        are recorded for provenance but not used to generate new
-        evaluations (``data_source="observed+sampled"`` arrives with
-        active sampling).
+        ``context`` carries the live fixed-context objects for the declared
+        ``context_params``; they are supplied to each sampled call and
+        recorded for provenance.
         """
-        if data_source != "observed":
-            raise NotImplementedError(
-                "only data_source='observed' is supported in this "
-                "iteration; sampled/active data arrives later"
+        if data_source not in ("observed", "sampled", "observed+sampled"):
+            raise ValueError(
+                "data_source must be 'observed', 'sampled', or "
+                "'observed+sampled'"
             )
         if not 0.0 < validation_fraction < 1.0:
             raise ValueError("validation_fraction must be in (0, 1)")
 
+        wants_sampling = data_source in ("sampled", "observed+sampled")
+        sample_cost_s = 0.0
+        n_sampled = 0
+        if wants_sampling:
+            if domain is None or max_new_exact_calls < 1:
+                raise ValueError(
+                    "sampled data requires a declared domain=Box(...) and "
+                    "max_new_exact_calls >= 1"
+                )
+            self._validate_domain(domain)
+            n_sampled, sample_cost_s = self._active_sample(
+                domain=domain,
+                context=context,
+                max_new_exact_calls=max_new_exact_calls,
+                wall_time_budget_s=wall_time_budget_s,
+                seed=seed,
+            )
+
         obs = self._observations.all()
+        if data_source == "sampled":
+            obs = [o for o in obs if o.provenance == "sampled"]
         n = len(obs)
         if n < min_samples:
             return PreparationReport(
@@ -382,10 +420,15 @@ class SurrogateFunction:
                 candidates=[],
                 insufficient=True,
                 message=(
-                    f"have {n} observations, need at least {min_samples}; "
-                    "run the function more, or lower min_samples"
+                    f"have {n} usable observations, need at least "
+                    f"{min_samples}; sample more (raise max_new_exact_calls) "
+                    "or lower min_samples"
                 ),
-                meta={"context_keys": sorted((context or {}).keys())},
+                meta={
+                    "context_keys": sorted((context or {}).keys()),
+                    "n_sampled": n_sampled,
+                    "sample_cost_s": sample_cost_s,
+                },
             )
 
         X, Y = self._build_xy(obs)
@@ -424,6 +467,8 @@ class SurrogateFunction:
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
             )
             if cand.ok:
+                if domain is not None:
+                    cand.domain_bounds = dict(domain.bounds)
                 cand.break_even = self._candidate_break_even(
                     cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval
                 )
@@ -452,11 +497,17 @@ class SurrogateFunction:
             n_train=len(train_idx),
             n_validation=len(val_idx),
             candidates=candidates,
+            validation_distribution=(
+                "declared input domain" if domain is not None
+                else "observed usage"
+            ),
             meta={
                 "context_keys": sorted((context or {}).keys()),
                 "n_features": int(X.shape[1]),
                 "n_targets": int(Y.shape[1]),
                 "mean_exact_cost_s": self.stats.mean_exact_cost_s(),
+                "n_sampled": n_sampled,
+                "sample_cost_s": sample_cost_s,
             },
         )
 
@@ -468,6 +519,93 @@ class SurrogateFunction:
         X = stack_rows(x_rows, what="varying inputs")
         Y = stack_rows(y_rows, what="outputs")
         return X, Y
+
+    # -- active sampling --------------------------------------------------
+
+    def _validate_domain(self, domain: "Box") -> None:
+        """Check the Box names real varying scalar parameters.
+
+        This first cut samples scalar varying parameters only: every Box
+        name must be a varying parameter, and every varying parameter must
+        be covered by the Box, so a sampled point fully specifies a call.
+        """
+        varying = set(self._varying_names)
+        box_names = set(domain.names)
+        unknown = box_names - varying
+        if unknown:
+            raise ValueError(
+                f"domain names {sorted(unknown)} are not varying parameters "
+                f"of {self._func.__name__!r}; varying parameters are "
+                f"{self._varying_names}"
+            )
+        missing = varying - box_names
+        if missing:
+            raise ValueError(
+                f"domain must bound every varying parameter; missing "
+                f"{sorted(missing)} (vector-valued inputs are not yet "
+                "supported for sampling)"
+            )
+
+    def _active_sample(
+        self,
+        *,
+        domain: "Box",
+        context: dict[str, Any] | None,
+        max_new_exact_calls: int,
+        wall_time_budget_s: float | None,
+        seed: int | None,
+    ) -> tuple[int, float]:
+        """Draw and evaluate points from the domain; record them.
+
+        Returns ``(n_sampled, total_wall_time_s)``. Each sampled point is
+        evaluated exactly, timed, and recorded with ``provenance="sampled"``
+        (and memoized, since it is a genuine exact result). Sampling stops
+        at the call budget or when the wall-time budget is exhausted,
+        whichever comes first.
+        """
+        ctx = context or {}
+        missing_ctx = [p for p in self.context_params if p not in ctx]
+        if missing_ctx:
+            raise ValueError(
+                f"context must supply the fixed-context parameters "
+                f"{missing_ctx} for sampled evaluation"
+            )
+        points = domain.sample(max_new_exact_calls, seed=seed)
+        start = time.perf_counter()
+        deadline = (
+            start + wall_time_budget_s
+            if wall_time_budget_s is not None
+            else None
+        )
+        n_done = 0
+        for pt in points:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            call_kwargs = {**pt, **{p: ctx[p] for p in self.context_params}}
+            t0 = time.perf_counter()
+            result = self._func(**call_kwargs)
+            cost_s = time.perf_counter() - t0
+
+            varying_args, varying_kwargs = self._split_args((), call_kwargs)
+            key = call_key(varying_args, varying_kwargs)
+            self.stats.exact_evals += 1
+            self.stats.exact_cost_s += cost_s
+            s_args, s_kwargs, s_result = self._maybe_snapshot(
+                varying_args, varying_kwargs, result
+            )
+            self._cache.put(key, s_result)
+            self._observations.add(
+                Observation(
+                    key=key,
+                    args=s_args,
+                    kwargs=s_kwargs,
+                    output=s_result,
+                    cost_s=cost_s,
+                    provenance="sampled",
+                )
+            )
+            n_done += 1
+        return n_done, time.perf_counter() - start
 
     @staticmethod
     def _historical_ood(
@@ -609,7 +747,7 @@ class SurrogateFunction:
                 f"model {model_id!r} did not fit successfully and cannot "
                 "be activated"
             )
-        region = BallRegion(cand.train_X)
+        region = self._region_for(cand)
         self._active = _ActiveSurrogate(
             model_id=cand.model_id,
             model_name=cand.model_name,
@@ -619,6 +757,24 @@ class SurrogateFunction:
             output_shape=cand.output_shape,
             output_scalar=cand.output_scalar,
         )
+
+    def _region_for(self, cand: CandidateResult):
+        """Eligibility region for a candidate.
+
+        A candidate prepared with a declared domain uses an explicit box
+        region (membership in the declared bounds); otherwise it uses the
+        implicit union-of-balls region around its training features. The
+        box columns follow the varying-parameter feature-row order.
+        """
+        if cand.domain_bounds:
+            lo = np.array(
+                [cand.domain_bounds[name][0] for name in self._varying_names]
+            )
+            hi = np.array(
+                [cand.domain_bounds[name][1] for name in self._varying_names]
+            )
+            return BoxRegion(lo, hi)
+        return BallRegion(cand.train_X)
 
     def deactivate(self) -> None:
         """Clear the active surrogate; calls return to exact execution."""
@@ -632,13 +788,20 @@ class SurrogateFunction:
         if self._active is None:
             return None
         a = self._active
-        return {
+        region = a.region
+        region_kind = "box" if isinstance(region, BoxRegion) else "balls"
+        info = {
             "model_id": a.model_id,
             "model_name": a.model_name,
-            "region_radius": a.region.radius,
-            "region_points": a.region.n,
+            "region_kind": region_kind,
             "rmse": a.candidate.metrics.rmse if a.candidate.metrics else None,
         }
+        if region_kind == "balls":
+            info["region_radius"] = region.radius
+            info["region_points"] = region.n
+        else:
+            info["domain_bounds"] = dict(a.candidate.domain_bounds or {})
+        return info
 
 
 def surrogate(
