@@ -45,9 +45,19 @@ MVP complete (items 1–6):
   which distribution the errors were validated on ("observed usage";
   the declared-domain case awaits active sampling).
 
+- Active sampling (`prepare(data_source="sampled" | "observed+sampled",
+  domain=Box(...), max_new_exact_calls=N, wall_time_budget_s=...)`):
+  draws points from a declared `Box` domain via a Latin hypercube design,
+  evaluates the exact function there (recording them with
+  `provenance="sampled"`) under a call/time budget, and reports the
+  sampling cost. Enables cold starts with no prior usage. A declared
+  domain also becomes the explicit (box) eligibility region at
+  activation, and validation is then labeled "declared input domain".
+  First cut supports scalar varying parameters; vector-input sampling is
+  deferred.
+
 Not yet implemented (next iterations): the Gaussian-process / MLP /
-neural models, and active sampling (acquiring new exact evaluations
-within a declared domain and budget).
+neural models, and vector-valued varying-input sampling.
 
 ## Setup
 

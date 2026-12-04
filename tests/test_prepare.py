@@ -96,13 +96,22 @@ def test_context_param_not_in_cache_key():
     assert f.stats.cache_hits == 1
 
 
-def test_prepare_rejects_unsupported_data_source():
+def test_prepare_rejects_invalid_data_source():
     @surrogate(version="v1")
     def f(x):
         return x
 
-    with pytest.raises(NotImplementedError):
-        f.prepare(data_source="observed+sampled")
+    with pytest.raises(ValueError):
+        f.prepare(data_source="bogus")
+
+
+def test_sampled_without_domain_or_budget_rejected():
+    @surrogate(version="v1")
+    def f(x):
+        return x
+
+    with pytest.raises(ValueError):
+        f.prepare(data_source="observed+sampled")  # no domain/budget
 
 
 def test_unknown_context_param_rejected_at_decoration():

@@ -28,10 +28,18 @@ Call routing (MVP item 4) now has all three stages:
    prediction (not cached, not recorded as a training label), else
 3. evaluate the exact function and record the observation.
 
-Eligibility uses the active surrogate's implicit region (a union of
-balls around the training points; see ``eligibility.py``). Membership is
-a necessary gate, not an accuracy guarantee; ineligible inputs fall
-through to exact execution.
+Eligibility uses either the active surrogate's implicit region (a union
+of balls around the training points) or, when the model was prepared
+with a declared ``Box`` domain, an explicit box region (see
+``eligibility.py`` and ``domain.py``). Membership is a necessary gate,
+not an accuracy guarantee; ineligible inputs fall through to exact
+execution.
+
+``prepare`` can gather training data by active sampling: drawing points
+from a declared domain and evaluating the exact function there, under a
+call/time budget. This supports cold starts (``data_source="sampled"``)
+with no prior usage, recording the new evaluations with
+``provenance="sampled"``.
 
 Prepared models are persisted to a registry (MVP item 5; see
 ``registry.py``) so a later process can ``activate`` one by id without
