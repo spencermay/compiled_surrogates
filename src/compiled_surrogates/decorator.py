@@ -50,6 +50,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .breakeven import BreakEven, compute_break_even
 from .cache import ExactCache
 from .eligibility import BallRegion
 from .features import feature_row, flatten, stack_rows
@@ -106,14 +107,23 @@ class _Stats:
     exact_evals: int = 0
     cache_hits: int = 0
     surrogate_hits: int = 0
-    """Calls served by the active surrogate. Watching this against
-    exact_evals after activation surfaces input-distribution shift: a
-    rising share of exact fallbacks means calls are landing outside the
-    surrogate's eligibility region."""
+    """Calls served by the active surrogate (eligible, in-region)."""
+    ood_fallbacks: int = 0
+    """Calls that reached an active surrogate but fell outside its region
+    and were served exactly. ``ood_fallbacks / (surrogate_hits +
+    ood_fallbacks)`` is the live, measured out-of-distribution rate -- the
+    real counterpart to the historical estimate in the break-even
+    forecast, and a direct signal of input-distribution shift."""
     exact_cost_s: float = 0.0
 
     def mean_exact_cost_s(self) -> float:
         return self.exact_cost_s / self.exact_evals if self.exact_evals else 0.0
+
+    def live_ood_rate(self) -> float | None:
+        """Measured OOD rate since activation, or None if no surrogate
+        call has been routed yet."""
+        routed = self.surrogate_hits + self.ood_fallbacks
+        return self.ood_fallbacks / routed if routed else None
 
 
 class SurrogateFunction:
@@ -247,6 +257,10 @@ class SurrogateFunction:
                 # cached (the cache holds exact results) nor recorded as a
                 # training label.
                 return self._unflatten_output(pred)
+            # Active surrogate, but this input is outside its region: a
+            # measured out-of-distribution event. It falls through to
+            # exact execution below and is counted as drift.
+            self.stats.ood_fallbacks += 1
 
         # Stage 3: exact evaluation + record.
         start = time.perf_counter()
@@ -372,6 +386,17 @@ class SurrogateFunction:
         Xtr, Ytr = X[train_idx], Y[train_idx]
         Xval, Yval = X[val_idx], Y[val_idx]
 
+        # Break-even inputs shared across candidates: the eligibility
+        # region is built from the same training split each candidate uses,
+        # so the historical OOD rate is measured once on the held-out rows.
+        c_exact = self.stats.mean_exact_cost_s()
+        repeat_rate = (
+            self.stats.cache_hits / self.stats.calls
+            if self.stats.calls
+            else 0.0
+        )
+        p_ood_hist, n_ood_eval = self._historical_ood(Xtr, Xval)
+
         run = next(self._prepare_counter)
         candidates: list[CandidateResult] = []
         for mdl in build_portfolio(models):
@@ -379,6 +404,10 @@ class SurrogateFunction:
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
             )
+            if cand.ok:
+                cand.break_even = self._candidate_break_even(
+                    cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval
+                )
             candidates.append(cand)
             if cand.ok:
                 self._prepared[model_id] = cand
@@ -408,6 +437,59 @@ class SurrogateFunction:
         X = stack_rows(x_rows, what="varying inputs")
         Y = stack_rows(y_rows, what="outputs")
         return X, Y
+
+    @staticmethod
+    def _historical_ood(
+        Xtr: np.ndarray, Xval: np.ndarray
+    ) -> tuple[float | None, int]:
+        """Fraction of held-out rows outside the training region.
+
+        Builds the eligibility region from the training split (exactly the
+        region ``activate`` would build) and measures how many held-out
+        observations fall outside it. This estimates the rate at which the
+        observed usage pattern already drifts out of the surrogate's
+        trusted region -- the OOD term in the break-even cost model.
+        Returns ``(None, n)`` when there are no held-out rows.
+        """
+        n_val = len(Xval)
+        if n_val == 0:
+            return None, 0
+        region = BallRegion(Xtr)
+        inside = region.contains(Xval)
+        p_ood = float(1.0 - np.mean(inside))
+        return p_ood, n_val
+
+    @staticmethod
+    def _candidate_break_even(
+        cand: CandidateResult,
+        c_exact: float,
+        repeat_rate: float,
+        p_ood_hist: float | None,
+        n_ood_eval: int,
+    ) -> BreakEven | None:
+        """Break-even for one candidate, or None if exact cost is unknown.
+
+        ``c_pred`` is the measured per-prediction cost: the candidate's
+        validation predict time divided by the number of validation rows.
+        ``prep_cost`` is its fit time. Both are measured during prepare.
+        """
+        if c_exact <= 0.0:
+            # No exact evaluations were timed (e.g. all calls were cache
+            # hits); a break-even against exact cost is not computable.
+            return None
+        c_pred = (
+            cand.predict_time_s / cand.n_validation
+            if cand.n_validation
+            else 0.0
+        )
+        return compute_break_even(
+            c_exact=c_exact,
+            c_pred=c_pred,
+            prep_cost_s=cand.fit_time_s,
+            repeat_rate=repeat_rate,
+            p_ood_hist=p_ood_hist,
+            n_ood_eval=n_ood_eval,
+        )
 
     @staticmethod
     def _output_template(sample_output: Any) -> tuple[tuple[int, ...], bool]:

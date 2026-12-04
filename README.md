@@ -8,7 +8,7 @@ See `planning/design_brief.md` for the full design and scope.
 
 ## Status
 
-MVP items 1–5:
+MVP complete (items 1–6):
 
 - `@surrogate` wrapping with explicit `version` and fixed `context`.
 - Cache/artifact identity derived from version + context + config.
@@ -27,9 +27,17 @@ MVP items 1–5:
   `prepare` saves each fitted candidate (model, training features,
   validation results including held-out predictions); `activate` loads a
   model by id from disk when it was not prepared in the current process.
+- Measured break-even vs. exact-with-memoization, per candidate in the
+  report: uses measured exact/prediction/prep costs and the observed
+  repeat rate, and reports the break-even call count as a range over the
+  out-of-distribution rate (best case `p_ood=0` to the measured
+  historical rate). Recommends memoization/exact when a surrogate does
+  not pay off. A live `ood_fallbacks` counter tracks post-activation
+  drift. Learning-curve / additional-samples forecasts are reported as
+  "insufficient evidence" pending active sampling.
 
-Not yet implemented (next iterations): break-even reporting, and the
-Gaussian-process / MLP / neural models.
+Not yet implemented (next iterations): the Gaussian-process / MLP /
+neural models, and active sampling with learning-curve forecasts.
 
 ## Setup
 

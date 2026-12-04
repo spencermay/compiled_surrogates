@@ -5,11 +5,12 @@ inspectable, read-only summary: it does not activate or retrain anything.
 ``report.accepted(...)`` answers "does the best candidate meet this
 acceptance policy?" against the already-measured held-out metrics.
 
-Scope of this iteration: observed-only data, the three-model portfolio,
-held-out validation, timings, and acceptance inspection. Persistence,
-break-even forecasts, and across-domain validation are later iterations;
-fields that will carry them are deliberately absent so the report does
-not imply evidence it does not have.
+Scope: observed-only data, the three-model portfolio, held-out
+validation, timings, acceptance inspection, and a measured break-even
+forecast per candidate (see ``breakeven.py``). Across-domain validation
+and learning-curve forecasts are later iterations; fields that will carry
+them are deliberately absent so the report does not imply evidence it
+does not have.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .breakeven import BreakEven
 from .validation import Metrics
 
 __all__ = ["CandidateResult", "PreparationReport"]
@@ -45,6 +47,9 @@ class CandidateResult:
     """Shape of one exact output, to reshape flat predictions back."""
     output_scalar: bool = False
     """Whether the exact output was a scalar (predict returns a float)."""
+    break_even: BreakEven | None = None
+    """Measured/forecast break-even against exact+memoization (None for a
+    failed candidate, or when exact cost was not measured)."""
 
     @property
     def ok(self) -> bool:
@@ -153,6 +158,23 @@ class PreparationReport:
                     f"nrmse={m.nrmse:.4g} max_err={m.max_error:.4g} "
                     f"fit={c.fit_time_s:.3g}s predict={c.predict_time_s:.3g}s"
                 )
+                if c.break_even is not None:
+                    lines.append(c.break_even.summary())
             else:
                 lines.append(f"  {c.model_name:<14} FAILED: {c.error}")
         return "\n".join(lines)
+
+    def break_even_summary(self, metric: str = "rmse") -> str:
+        """Break-even detail for the best candidate (by ``metric``)."""
+        best = self.best(metric)
+        if best is None:
+            return "no successful candidate to report break-even for"
+        if best.break_even is None:
+            return (
+                f"{best.model_name} [{best.model_id}]: break-even "
+                "unavailable (exact cost was not measured)"
+            )
+        return (
+            f"{best.model_name} [{best.model_id}]:\n"
+            + best.break_even.summary()
+        )

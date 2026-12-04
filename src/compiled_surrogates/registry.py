@@ -33,6 +33,7 @@ from typing import Any
 import joblib
 import numpy as np
 
+from .breakeven import BreakEven
 from .report import CandidateResult
 from .validation import Metrics
 
@@ -85,6 +86,7 @@ class Registry:
             "fit_time_s": cand.fit_time_s,
             "predict_time_s": cand.predict_time_s,
             "metrics": _metrics_to_json(cand.metrics),
+            "break_even": _break_even_to_json(cand.break_even),
         }
         tmp = d / "meta.json.tmp"
         tmp.write_text(json.dumps(meta, indent=2))
@@ -133,6 +135,7 @@ class Registry:
             train_X=bundle["train_X"],
             output_shape=tuple(meta["output_shape"]),
             output_scalar=meta["output_scalar"],
+            break_even=_break_even_from_json(meta.get("break_even")),
         )
 
     # -- delete -----------------------------------------------------------
@@ -176,3 +179,28 @@ def _metrics_from_json(d: dict[str, Any] | None) -> Metrics | None:
         y_true=np.asarray(d["y_true"], dtype=float),
         y_pred=np.asarray(d["y_pred"], dtype=float),
     )
+
+
+def _break_even_to_json(b: BreakEven | None) -> dict[str, Any] | None:
+    if b is None:
+        return None
+    return {
+        "c_exact": b.c_exact,
+        "c_pred": b.c_pred,
+        "prep_cost_s": b.prep_cost_s,
+        "repeat_rate": b.repeat_rate,
+        "p_ood_hist": b.p_ood_hist,
+        "n_ood_eval": b.n_ood_eval,
+        "baseline_per_call_s": b.baseline_per_call_s,
+        "surrogate_best_per_call_s": b.surrogate_best_per_call_s,
+        "surrogate_real_per_call_s": b.surrogate_real_per_call_s,
+        "breakeven_calls_best": b.breakeven_calls_best,
+        "breakeven_calls_real": b.breakeven_calls_real,
+        "ood_supported": b.ood_supported,
+    }
+
+
+def _break_even_from_json(d: dict[str, Any] | None) -> BreakEven | None:
+    if d is None:
+        return None
+    return BreakEven(**d)

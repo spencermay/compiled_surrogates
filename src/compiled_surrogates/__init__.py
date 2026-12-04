@@ -1,17 +1,19 @@
 """Compiled Surrogates: memoize expensive deterministic functions and
 help decide whether a learned surrogate would pay off.
 
-MVP items 1-4: function wrapping with versioning and context, exact LRU
-memoization, bounded observation storage, observed-only preparation with
-a small model portfolio and held-out validation, and explicit activation
-with surrogate call routing (eligible inputs served by the surrogate,
-others falling back to exact execution), and a persistent model registry
-so prepared models survive the process that prepared them. Break-even
-reporting arrives in a later iteration.
+The MVP is complete: function wrapping with versioning and context,
+exact LRU memoization, bounded observation storage, observed-only
+preparation with a small model portfolio and held-out validation,
+explicit activation with surrogate call routing (eligible inputs served
+by the surrogate, others falling back to exact execution), a persistent
+model registry so prepared models survive the process that prepared
+them, and a measured break-even forecast against the exact-with-
+memoization baseline.
 """
 
 from __future__ import annotations
 
+from .breakeven import BreakEven
 from .decorator import (
     MemoizationPolicy,
     ObservationPolicy,
@@ -33,4 +35,5 @@ __all__ = [
     "PreparationReport",
     "CandidateResult",
     "Registry",
+    "BreakEven",
 ]
