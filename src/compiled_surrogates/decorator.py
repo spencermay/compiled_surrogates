@@ -37,7 +37,10 @@ from typing import Any, Callable
 
 import numpy as np
 
+import itertools
+
 from .cache import ExactCache
+from .eligibility import BallRegion
 from .features import feature_row, flatten, stack_rows
 from .keys import call_key, identity_digest
 from .models import build_portfolio
@@ -67,12 +70,34 @@ class ObservationPolicy:
 
 
 @dataclass
+class _ActiveSurrogate:
+    """The currently activated surrogate and the evidence to route to it."""
+
+    model_id: str
+    model_name: str
+    model: Any
+    region: BallRegion
+    candidate: CandidateResult
+    output_shape: tuple[int, ...]
+    """Shape of a single exact output, used to reshape a flat surrogate
+    prediction back to the function's output form."""
+    output_scalar: bool
+    """True when the exact output was a Python/NumPy scalar, so predictions
+    are returned as a float rather than a length-1 array."""
+
+
+@dataclass
 class _Stats:
     """Lightweight usage statistics gathered as calls flow through."""
 
     calls: int = 0
     exact_evals: int = 0
     cache_hits: int = 0
+    surrogate_hits: int = 0
+    """Calls served by the active surrogate. Watching this against
+    exact_evals after activation surfaces input-distribution shift: a
+    rising share of exact fallbacks means calls are landing outside the
+    surrogate's eligibility region."""
     exact_cost_s: float = 0.0
 
     def mean_exact_cost_s(self) -> float:
@@ -132,7 +157,13 @@ class SurrogateFunction:
             seed=observe.seed,
         )
         self.stats = _Stats()
-        self._active_model = None  # set by activate() in a later iteration
+        # Active surrogate (set by activate()): the fitted model, the
+        # eligibility region, and the candidate record it came from.
+        self._active: _ActiveSurrogate | None = None
+        self._prepare_counter = itertools.count()
+        # model_id -> CandidateResult for every successfully prepared
+        # candidate, so activate() can select one without refitting.
+        self._prepared: dict[str, CandidateResult] = {}
 
     def _validate_context_params(self) -> None:
         params = set(self._signature.parameters)
@@ -188,7 +219,19 @@ class SurrogateFunction:
             self.stats.cache_hits += 1
             return value
 
-        # Stage 2 (surrogate) is added in a later iteration.
+        # Stage 2: active surrogate for an eligible input. Domain
+        # membership alone does not guarantee accuracy, so eligibility is
+        # a necessary gate, not a promise; outside-region inputs fall
+        # through to exact execution.
+        if self._active is not None:
+            x = feature_row(varying_args, varying_kwargs)
+            if self._active.region.contains_one(x):
+                pred = self._active.model.predict(x.reshape(1, -1))
+                self.stats.surrogate_hits += 1
+                # A surrogate value is not an exact result: it is neither
+                # cached (the cache holds exact results) nor recorded as a
+                # training label.
+                return self._unflatten_output(pred)
 
         # Stage 3: exact evaluation + record.
         start = time.perf_counter()
@@ -368,10 +411,68 @@ class SurrogateFunction:
                 error=f"{type(exc).__name__}: {exc}",
             )
 
-    def activate(self, *args: Any, **kwargs: Any):
-        raise NotImplementedError(
-            "activate() lands in the next iteration."
+    def _unflatten_output(self, pred: np.ndarray) -> Any:
+        """Reshape one flat prediction row back to the output's form."""
+        assert self._active is not None
+        row = np.asarray(pred, dtype=float).reshape(-1)
+        if self._active.output_scalar:
+            return float(row[0])
+        return row.reshape(self._active.output_shape)
+
+    # -- activation -------------------------------------------------------
+
+    def activate(self, model_id: str) -> None:
+        """Route eligible calls to a prepared model, by its ``model_id``.
+
+        The model must come from a ``prepare`` run on this same wrapped
+        function (its ``model_id`` is namespaced by the function identity)
+        and must have fitted successfully. Activation does not retrain:
+        it reuses the fitted model and rebuilds the eligibility region
+        from the training features the model was fit on. Raises
+        ``KeyError`` for an unknown id and ``ValueError`` for a failed or
+        ineligible candidate.
+        """
+        cand = self._prepared.get(model_id)
+        if cand is None:
+            raise KeyError(
+                f"no prepared model {model_id!r} for this function; call "
+                "prepare() and use a model_id from its report"
+            )
+        if not cand.ok or cand.model is None or cand.train_X is None:
+            raise ValueError(
+                f"model {model_id!r} did not fit successfully and cannot "
+                "be activated"
+            )
+        region = BallRegion(cand.train_X)
+        self._active = _ActiveSurrogate(
+            model_id=cand.model_id,
+            model_name=cand.model_name,
+            model=cand.model,
+            region=region,
+            candidate=cand,
+            output_shape=cand.model_meta["output_shape"],
+            output_scalar=cand.model_meta["output_scalar"],
         )
+
+    def deactivate(self) -> None:
+        """Clear the active surrogate; calls return to exact execution."""
+        self._active = None
+
+    @property
+    def active_model_id(self) -> str | None:
+        return self._active.model_id if self._active else None
+
+    def active_model_info(self) -> dict[str, Any] | None:
+        if self._active is None:
+            return None
+        a = self._active
+        return {
+            "model_id": a.model_id,
+            "model_name": a.model_name,
+            "region_radius": a.region.radius,
+            "region_points": a.region.n,
+            "rmse": a.candidate.metrics.rmse if a.candidate.metrics else None,
+        }
 
 
 def surrogate(
