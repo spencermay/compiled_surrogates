@@ -32,19 +32,23 @@ Eligibility uses the active surrogate's implicit region (a union of
 balls around the training points; see ``eligibility.py``). Membership is
 a necessary gate, not an accuracy guarantee; ineligible inputs fall
 through to exact execution.
+
+Prepared models are persisted to a registry (MVP item 5; see
+``registry.py``) so a later process can ``activate`` one by id without
+re-running ``prepare``.
 """
 
 from __future__ import annotations
 
 import functools
 import inspect
+import itertools
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-
-import itertools
 
 from .cache import ExactCache
 from .eligibility import BallRegion
@@ -52,6 +56,7 @@ from .features import feature_row, flatten, stack_rows
 from .keys import call_key, identity_digest
 from .models import build_portfolio
 from .observations import Observation, ObservationStore
+from .registry import DEFAULT_ROOT, Registry
 from .report import CandidateResult, PreparationReport
 from .snapshot import snapshot
 from .validation import compute_metrics
@@ -125,6 +130,7 @@ class SurrogateFunction:
         observe: ObservationPolicy | None = None,
         model: str = "auto",
         activation: str = "manual",
+        cache_dir: str | Path = DEFAULT_ROOT,
     ) -> None:
         if not deterministic:
             raise ValueError(
@@ -171,6 +177,8 @@ class SurrogateFunction:
         # model_id -> CandidateResult for every successfully prepared
         # candidate, so activate() can select one without refitting.
         self._prepared: dict[str, CandidateResult] = {}
+        # Persistent store so prepared models survive this process.
+        self.registry = Registry(cache_dir)
 
     def _validate_context_params(self) -> None:
         params = set(self._signature.parameters)
@@ -307,14 +315,19 @@ class SurrogateFunction:
         validation_fraction: float = 0.25,
         min_samples: int = 8,
         seed: int | None = 0,
+        persist: bool = True,
     ) -> PreparationReport:
         """Fit the portfolio on recorded observations and validate.
 
         Observed-only: builds the training/validation data from the
         observation store, fits each candidate on a held-out split, and
         measures RMSE, normalized RMSE, max error, and timings. It does
-        not activate or persist anything; inspect the returned report and
-        call ``activate`` (a later iteration) separately.
+        not activate anything; inspect the returned report and call
+        ``activate`` separately.
+
+        ``persist`` (default True) writes each successfully fitted
+        candidate to the registry so a later process can activate it by id
+        without re-preparing. Failed candidates are never persisted.
 
         ``context`` may carry the live fixed-context objects for the
         declared ``context_params``; in this observed-only iteration they
@@ -369,6 +382,8 @@ class SurrogateFunction:
             candidates.append(cand)
             if cand.ok:
                 self._prepared[model_id] = cand
+                if persist:
+                    self.registry.save(self.identity, cand)
 
         return PreparationReport(
             identity=self.identity,
@@ -457,17 +472,24 @@ class SurrogateFunction:
 
         The model must come from a ``prepare`` run on this same wrapped
         function (its ``model_id`` is namespaced by the function identity)
-        and must have fitted successfully. Activation does not retrain:
-        it reuses the fitted model and rebuilds the eligibility region
-        from the training features the model was fit on. Raises
-        ``KeyError`` for an unknown id and ``ValueError`` for a failed or
-        ineligible candidate.
+        and must have fitted successfully. The model is looked up first
+        among candidates prepared in this process, then in the persistent
+        registry, so a fresh process can activate a previously prepared
+        model without re-running ``prepare``. Activation does not
+        retrain: it reuses the fitted model and rebuilds the eligibility
+        region from the training features the model was fit on. Raises
+        ``KeyError`` for an unknown id and ``ValueError`` for a failed
+        candidate.
         """
         cand = self._prepared.get(model_id)
+        if cand is None and self.registry.has(self.identity, model_id):
+            cand = self.registry.load(self.identity, model_id)
+            self._prepared[model_id] = cand  # cache in-process
         if cand is None:
             raise KeyError(
                 f"no prepared model {model_id!r} for this function; call "
-                "prepare() and use a model_id from its report"
+                "prepare() and use a model_id from its report, or ensure "
+                "it was persisted under this function's identity"
             )
         if not cand.ok or cand.model is None or cand.train_X is None:
             raise ValueError(
@@ -517,6 +539,7 @@ def surrogate(
     observe: ObservationPolicy | None = None,
     model: str = "auto",
     activation: str = "manual",
+    cache_dir: str | Path = DEFAULT_ROOT,
 ) -> Callable[[Callable[..., Any]], SurrogateFunction]:
     """Wrap a deterministic numerical function.
 
@@ -524,6 +547,8 @@ def surrogate(
     into the artifact identity). ``context_params`` names the function
     parameters that carry fixed context; those are excluded from the
     surrogate's feature matrix and from the per-call cache key.
+    ``cache_dir`` is the root of the persistent model registry (default
+    ``model_cache/``).
     """
 
     def decorate(func: Callable[..., Any]) -> SurrogateFunction:
@@ -538,6 +563,7 @@ def surrogate(
             observe=observe,
             model=model,
             activation=activation,
+            cache_dir=cache_dir,
         )
 
     return decorate

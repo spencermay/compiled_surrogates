@@ -8,7 +8,7 @@ See `planning/design_brief.md` for the full design and scope.
 
 ## Status
 
-MVP items 1–4:
+MVP items 1–5:
 
 - `@surrogate` wrapping with explicit `version` and fixed `context`.
 - Cache/artifact identity derived from version + context + config.
@@ -23,9 +23,13 @@ MVP items 1–4:
   prepared surrogate; ineligible inputs fall back to exact execution.
   Eligibility is an implicit union-of-balls region around the training
   points. Surrogate predictions are not cached or recorded as labels.
+- Persistent model registry (`cache_dir`, default `model_cache/`):
+  `prepare` saves each fitted candidate (model, training features,
+  validation results including held-out predictions); `activate` loads a
+  model by id from disk when it was not prepared in the current process.
 
-Not yet implemented (next iterations): persistent artifacts, break-even
-reporting, and the Gaussian-process / MLP / neural models.
+Not yet implemented (next iterations): break-even reporting, and the
+Gaussian-process / MLP / neural models.
 
 ## Setup
 
