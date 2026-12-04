@@ -1,34 +1,50 @@
 """The ``@surrogate`` decorator and the wrapped-function object.
 
-This is the foundation layer (MVP items 1 and 2). It provides:
+Covers MVP items 1-2 (wrapping, identity, memoization, observation
+recording) and item 3 (observed-only preparation with the model
+portfolio and held-out validation).
 
-* wrapping with explicit version and fixed context,
-* a cache/artifact identity derived from version + context + config,
-* exact memoization with snapshotting of mutable inputs/outputs,
-* observation recording with timing and provenance,
-* exact fallback for every call.
+Fixed context vs. varying inputs
+--------------------------------
+Context parameters are declared by name at decoration time
+(``context_params=["data"]``). They are the extra, consistent data the
+function needs to run (e.g. a dataset). They are held fixed across a
+usage pattern: they fold into the artifact identity and are excluded from
+the surrogate's feature matrix. Everything else is a varying input -- the
+low-dimensional parameters the surrogate learns over.
 
-Call routing currently has two of its three eventual stages:
+Separating them matters for two reasons:
 
-1. return an exact memoization hit, else
-2. (surrogate stage -- added in a later iteration), else
-3. evaluate the exact function and record the observation.
+* The exact cache keys on varying inputs only, so repeated calls with the
+  same parameters and the same fixed data hit the cache even though the
+  (large) data object is passed each time.
+* Preparation builds the feature matrix from varying inputs only; the
+  high-dimensional context never enters ``X``.
 
-``prepare`` and ``activate`` are declared so the API shape is visible but
-raise ``NotImplementedError`` until the preparation iteration lands.
+Call routing has two of its three eventual stages: return an exact
+memoization hit, else evaluate the exact function and record the
+observation. The surrogate stage arrives with ``activate`` in a later
+iteration.
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
+import numpy as np
+
 from .cache import ExactCache
+from .features import feature_row, flatten, stack_rows
 from .keys import call_key, identity_digest
+from .models import build_portfolio
 from .observations import Observation, ObservationStore
+from .report import CandidateResult, PreparationReport
 from .snapshot import snapshot
+from .validation import compute_metrics
 
 __all__ = [
     "surrogate",
@@ -52,12 +68,7 @@ class ObservationPolicy:
 
 @dataclass
 class _Stats:
-    """Lightweight usage statistics gathered as calls flow through.
-
-    Cache hits count as repetitions (they are not new observations). Exact
-    evaluations contribute to the measured exact-cost summary used later
-    for break-even estimates.
-    """
+    """Lightweight usage statistics gathered as calls flow through."""
 
     calls: int = 0
     exact_evals: int = 0
@@ -76,6 +87,7 @@ class SurrogateFunction:
         version: str,
         deterministic: bool = True,
         context: dict[str, Any] | None = None,
+        context_params: list[str] | None = None,
         immutable_io: bool = False,
         memoize: MemoizationPolicy | None = None,
         observe: ObservationPolicy | None = None,
@@ -88,9 +100,12 @@ class SurrogateFunction:
             )
         functools.update_wrapper(self, func)
         self._func = func
+        self._signature = inspect.signature(func)
         self.version = version
         self.deterministic = deterministic
         self.context = dict(context) if context else {}
+        self.context_params = list(context_params) if context_params else []
+        self._validate_context_params()
         self.immutable_io = immutable_io
         self.model_choice = model
         self.activation_mode = activation
@@ -103,6 +118,7 @@ class SurrogateFunction:
                 "max_samples": observe.max_samples,
                 "retention": observe.retention,
             },
+            "context_params": sorted(self.context_params),
             "model": model,
         }
         self.identity = identity_digest(
@@ -118,11 +134,50 @@ class SurrogateFunction:
         self.stats = _Stats()
         self._active_model = None  # set by activate() in a later iteration
 
+    def _validate_context_params(self) -> None:
+        params = set(self._signature.parameters)
+        unknown = [p for p in self.context_params if p not in params]
+        if unknown:
+            raise ValueError(
+                f"context_params {unknown} are not parameters of "
+                f"{self._func.__name__!r}; its parameters are "
+                f"{sorted(params)}"
+            )
+
+    # -- argument separation ---------------------------------------------
+
+    def _split_args(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        """Return the varying positional args and keyword args for a call.
+
+        Binds the call to the signature, drops the declared context
+        parameters, and returns the remaining varying inputs. Positional
+        varying inputs keep their order; the rest become keyword inputs.
+        """
+        if not self.context_params:
+            return args, kwargs
+        bound = self._signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        varying = {
+            name: value
+            for name, value in bound.arguments.items()
+            if name not in self.context_params
+        }
+        # Preserve positional order from the signature for stability.
+        ordered = [
+            varying[name]
+            for name in self._signature.parameters
+            if name in varying
+        ]
+        return tuple(ordered), {}
+
     # -- call routing -----------------------------------------------------
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self.stats.calls += 1
-        key = call_key(args, kwargs)
+        varying_args, varying_kwargs = self._split_args(args, kwargs)
+        key = call_key(varying_args, varying_kwargs)
 
         # Stage 1: exact memoization hit.
         try:
@@ -142,16 +197,16 @@ class SurrogateFunction:
         self.stats.exact_evals += 1
         self.stats.exact_cost_s += cost_s
 
-        stored_args, stored_kwargs, stored_result = self._maybe_snapshot(
-            args, kwargs, result
+        s_args, s_kwargs, s_result = self._maybe_snapshot(
+            varying_args, varying_kwargs, result
         )
-        self._cache.put(key, stored_result)
+        self._cache.put(key, s_result)
         self._observations.add(
             Observation(
                 key=key,
-                args=stored_args,
-                kwargs=stored_kwargs,
-                output=stored_result,
+                args=s_args,
+                kwargs=s_kwargs,
+                output=s_result,
                 cost_s=cost_s,
                 provenance="observed",
             )
@@ -191,17 +246,131 @@ class SurrogateFunction:
             "retention": self._observations.retention,
         }
 
-    # -- preparation / activation (later iteration) -----------------------
+    # -- preparation ------------------------------------------------------
 
-    def prepare(self, *args: Any, **kwargs: Any):
-        raise NotImplementedError(
-            "prepare() lands in the preparation iteration; the foundation "
-            "provides wrapping, memoization, and observation recording only."
+    def prepare(
+        self,
+        *,
+        context: dict[str, Any] | None = None,
+        data_source: str = "observed",
+        models: list[str] | None = None,
+        validation_fraction: float = 0.25,
+        min_samples: int = 8,
+        seed: int | None = 0,
+    ) -> PreparationReport:
+        """Fit the portfolio on recorded observations and validate.
+
+        Observed-only: builds the training/validation data from the
+        observation store, fits each candidate on a held-out split, and
+        measures RMSE, normalized RMSE, max error, and timings. It does
+        not activate or persist anything; inspect the returned report and
+        call ``activate`` (a later iteration) separately.
+
+        ``context`` may carry the live fixed-context objects for the
+        declared ``context_params``; in this observed-only iteration they
+        are recorded for provenance but not used to generate new
+        evaluations (``data_source="observed+sampled"`` arrives with
+        active sampling).
+        """
+        if data_source != "observed":
+            raise NotImplementedError(
+                "only data_source='observed' is supported in this "
+                "iteration; sampled/active data arrives later"
+            )
+        if not 0.0 < validation_fraction < 1.0:
+            raise ValueError("validation_fraction must be in (0, 1)")
+
+        obs = self._observations.all()
+        n = len(obs)
+        if n < min_samples:
+            return PreparationReport(
+                identity=self.identity,
+                data_source=data_source,
+                n_observations=n,
+                n_train=0,
+                n_validation=0,
+                candidates=[],
+                insufficient=True,
+                message=(
+                    f"have {n} observations, need at least {min_samples}; "
+                    "run the function more, or lower min_samples"
+                ),
+                meta={"context_keys": sorted((context or {}).keys())},
+            )
+
+        X, Y = self._build_xy(obs)
+        rng = np.random.default_rng(seed)
+        perm = rng.permutation(n)
+        n_val = max(1, int(round(n * validation_fraction)))
+        n_val = min(n_val, n - 1)  # always keep at least one training row
+        val_idx = perm[:n_val]
+        train_idx = perm[n_val:]
+        Xtr, Ytr = X[train_idx], Y[train_idx]
+        Xval, Yval = X[val_idx], Y[val_idx]
+
+        candidates: list[CandidateResult] = []
+        for mdl in build_portfolio(models):
+            candidates.append(
+                self._evaluate_candidate(mdl, Xtr, Ytr, Xval, Yval)
+            )
+
+        return PreparationReport(
+            identity=self.identity,
+            data_source=data_source,
+            n_observations=n,
+            n_train=len(train_idx),
+            n_validation=len(val_idx),
+            candidates=candidates,
+            meta={
+                "context_keys": sorted((context or {}).keys()),
+                "n_features": int(X.shape[1]),
+                "n_targets": int(Y.shape[1]),
+                "mean_exact_cost_s": self.stats.mean_exact_cost_s(),
+            },
         )
+
+    def _build_xy(
+        self, obs: list[Observation]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        x_rows = [feature_row(o.args, o.kwargs) for o in obs]
+        y_rows = [flatten(o.output) for o in obs]
+        X = stack_rows(x_rows, what="varying inputs")
+        Y = stack_rows(y_rows, what="outputs")
+        return X, Y
+
+    def _evaluate_candidate(
+        self, mdl, Xtr, Ytr, Xval, Yval
+    ) -> CandidateResult:
+        try:
+            t0 = time.perf_counter()
+            mdl.fit(Xtr, Ytr)
+            fit_time = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            pred = mdl.predict(Xval)
+            predict_time = time.perf_counter() - t1
+            metrics = compute_metrics(Yval, pred)
+            return CandidateResult(
+                model_name=mdl.name,
+                metrics=metrics,
+                fit_time_s=fit_time,
+                predict_time_s=predict_time,
+                n_train=len(Xtr),
+                n_validation=len(Xval),
+            )
+        except Exception as exc:  # a candidate failing must not abort others
+            return CandidateResult(
+                model_name=mdl.name,
+                metrics=None,
+                fit_time_s=0.0,
+                predict_time_s=0.0,
+                n_train=len(Xtr),
+                n_validation=len(Xval),
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
     def activate(self, *args: Any, **kwargs: Any):
         raise NotImplementedError(
-            "activate() lands in the preparation iteration."
+            "activate() lands in the next iteration."
         )
 
 
@@ -210,6 +379,7 @@ def surrogate(
     version: str,
     deterministic: bool = True,
     context: dict[str, Any] | None = None,
+    context_params: list[str] | None = None,
     immutable_io: bool = False,
     memoize: MemoizationPolicy | None = None,
     observe: ObservationPolicy | None = None,
@@ -218,10 +388,10 @@ def surrogate(
 ) -> Callable[[Callable[..., Any]], SurrogateFunction]:
     """Wrap a deterministic numerical function.
 
-    Note: ``context`` here declares the fixed context's *identity* (what
-    distinguishes these artifacts). Passing the actual data object at call
-    time is handled in the preparation iteration; for the foundation,
-    context is metadata folded into the cache/artifact identity.
+    ``context`` declares the fixed context's identity metadata (folded
+    into the artifact identity). ``context_params`` names the function
+    parameters that carry fixed context; those are excluded from the
+    surrogate's feature matrix and from the per-call cache key.
     """
 
     def decorate(func: Callable[..., Any]) -> SurrogateFunction:
@@ -230,6 +400,7 @@ def surrogate(
             version=version,
             deterministic=deterministic,
             context=context,
+            context_params=context_params,
             immutable_io=immutable_io,
             memoize=memoize,
             observe=observe,
