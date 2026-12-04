@@ -1,10 +1,10 @@
 """Compiled Surrogates: memoize expensive deterministic functions and
 help decide whether a learned surrogate would pay off.
 
-This is the foundation layer (MVP items 1-2): function wrapping with
-versioning and context, exact LRU memoization, and bounded observation
-storage. Preparation, validation, activation, persistence, and
-break-even reporting arrive in later iterations.
+MVP items 1-3: function wrapping with versioning and context, exact LRU
+memoization, bounded observation storage, and observed-only preparation
+with a small model portfolio and held-out validation. Activation,
+persistence, and break-even reporting arrive in later iterations.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from .decorator import (
     surrogate,
 )
 from .observations import Observation
+from .report import CandidateResult, PreparationReport
 
 __version__ = "0.0.1"
 
@@ -25,4 +26,6 @@ __all__ = [
     "MemoizationPolicy",
     "ObservationPolicy",
     "Observation",
+    "PreparationReport",
+    "CandidateResult",
 ]
