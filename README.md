@@ -8,16 +8,24 @@ See `planning/design_brief.md` for the full design and scope.
 
 ## Status
 
-Foundation layer (MVP items 1–2):
+MVP items 1–4:
 
 - `@surrogate` wrapping with explicit `version` and fixed `context`.
 - Cache/artifact identity derived from version + context + config.
+- `context_params`: fixed-context arguments excluded from the cache key
+  and the surrogate's feature matrix.
 - Exact LRU memoization with snapshotting of mutable inputs/outputs.
 - Bounded observation storage with reservoir or FIFO retention.
-- Exact fallback and lightweight usage statistics.
+- `prepare`: observed-only fitting of a three-model portfolio
+  (polynomial, RBF, tree ensemble) with held-out validation and an
+  inspectable report (`accepted`, `ranked`, `best`, `summary`).
+- `activate(model_id)` / `deactivate()`: route eligible inputs to a
+  prepared surrogate; ineligible inputs fall back to exact execution.
+  Eligibility is an implicit union-of-balls region around the training
+  points. Surrogate predictions are not cached or recorded as labels.
 
-Not yet implemented (next iterations): `prepare`, held-out validation,
-`activate`, the model portfolio, persistence, and break-even reporting.
+Not yet implemented (next iterations): persistent artifacts, break-even
+reporting, and the Gaussian-process / MLP / neural models.
 
 ## Setup
 

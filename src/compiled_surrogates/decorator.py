@@ -21,10 +21,17 @@ Separating them matters for two reasons:
 * Preparation builds the feature matrix from varying inputs only; the
   high-dimensional context never enters ``X``.
 
-Call routing has two of its three eventual stages: return an exact
-memoization hit, else evaluate the exact function and record the
-observation. The surrogate stage arrives with ``activate`` in a later
-iteration.
+Call routing (MVP item 4) now has all three stages:
+
+1. return an exact memoization hit, else
+2. if a surrogate is active and the input is eligible, return its
+   prediction (not cached, not recorded as a training label), else
+3. evaluate the exact function and record the observation.
+
+Eligibility uses the active surrogate's implicit region (a union of
+balls around the training points; see ``eligibility.py``). Membership is
+a necessary gate, not an accuracy guarantee; ineligible inputs fall
+through to exact execution.
 """
 
 from __future__ import annotations
@@ -342,6 +349,7 @@ class SurrogateFunction:
             )
 
         X, Y = self._build_xy(obs)
+        out_shape, out_scalar = self._output_template(obs[0].output)
         rng = np.random.default_rng(seed)
         perm = rng.permutation(n)
         n_val = max(1, int(round(n * validation_fraction)))
@@ -351,11 +359,16 @@ class SurrogateFunction:
         Xtr, Ytr = X[train_idx], Y[train_idx]
         Xval, Yval = X[val_idx], Y[val_idx]
 
+        run = next(self._prepare_counter)
         candidates: list[CandidateResult] = []
         for mdl in build_portfolio(models):
-            candidates.append(
-                self._evaluate_candidate(mdl, Xtr, Ytr, Xval, Yval)
+            model_id = f"{self.identity}:{mdl.name}:r{run}"
+            cand = self._evaluate_candidate(
+                model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
             )
+            candidates.append(cand)
+            if cand.ok:
+                self._prepared[model_id] = cand
 
         return PreparationReport(
             identity=self.identity,
@@ -381,8 +394,20 @@ class SurrogateFunction:
         Y = stack_rows(y_rows, what="outputs")
         return X, Y
 
+    @staticmethod
+    def _output_template(sample_output: Any) -> tuple[tuple[int, ...], bool]:
+        """Record a single output's shape and whether it was a scalar."""
+        if isinstance(sample_output, (int, float, np.generic)) and not (
+            isinstance(sample_output, np.ndarray)
+        ):
+            return (), True
+        arr = np.asarray(sample_output, dtype=float)
+        if arr.ndim == 0:
+            return (), True
+        return arr.shape, False
+
     def _evaluate_candidate(
-        self, mdl, Xtr, Ytr, Xval, Yval
+        self, model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
     ) -> CandidateResult:
         try:
             t0 = time.perf_counter()
@@ -393,15 +418,21 @@ class SurrogateFunction:
             predict_time = time.perf_counter() - t1
             metrics = compute_metrics(Yval, pred)
             return CandidateResult(
+                model_id=model_id,
                 model_name=mdl.name,
                 metrics=metrics,
                 fit_time_s=fit_time,
                 predict_time_s=predict_time,
                 n_train=len(Xtr),
                 n_validation=len(Xval),
+                model=mdl,
+                train_X=Xtr,
+                output_shape=out_shape,
+                output_scalar=out_scalar,
             )
         except Exception as exc:  # a candidate failing must not abort others
             return CandidateResult(
+                model_id=model_id,
                 model_name=mdl.name,
                 metrics=None,
                 fit_time_s=0.0,
@@ -450,8 +481,8 @@ class SurrogateFunction:
             model=cand.model,
             region=region,
             candidate=cand,
-            output_shape=cand.model_meta["output_shape"],
-            output_scalar=cand.model_meta["output_scalar"],
+            output_shape=cand.output_shape,
+            output_scalar=cand.output_scalar,
         )
 
     def deactivate(self) -> None:

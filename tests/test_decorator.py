@@ -135,10 +135,10 @@ def test_policies_thread_through():
     assert f.observation_info()["seen"] == 5
 
 
-def test_activate_not_yet_implemented():
+def test_activate_rejects_unknown_model_id():
     @surrogate(version="v1")
     def f(x):
         return x
 
-    with pytest.raises(NotImplementedError):
-        f.activate()
+    with pytest.raises(KeyError):
+        f.activate("no-such-model")
