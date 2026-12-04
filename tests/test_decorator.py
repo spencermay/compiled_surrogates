@@ -135,12 +135,10 @@ def test_policies_thread_through():
     assert f.observation_info()["seen"] == 5
 
 
-def test_prepare_and_activate_not_yet_implemented():
+def test_activate_not_yet_implemented():
     @surrogate(version="v1")
     def f(x):
         return x
 
-    with pytest.raises(NotImplementedError):
-        f.prepare()
     with pytest.raises(NotImplementedError):
         f.activate()
