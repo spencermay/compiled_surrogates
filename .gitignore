@@ -3,3 +3,6 @@
 model_cache/
 
 .kiro/
+
+*__pycache__/
+*.egg-info/

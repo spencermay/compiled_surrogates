@@ -8,7 +8,7 @@ version = "0.0.1"
 description = "A decorator that memoizes expensive deterministic functions and helps decide whether a learned surrogate would pay off."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
