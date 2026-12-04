@@ -19,9 +19,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .breakeven import BreakEven
+from .learning_curve import LearningCurve, TargetForecast, forecast_targets
 from .validation import Metrics
 
 __all__ = ["CandidateResult", "PreparationReport"]
+
+# Default forecast targets: normalized RMSE at 5%, 2%, 1%.
+DEFAULT_FORECAST_TARGETS = (0.05, 0.02, 0.01)
 
 
 @dataclass
@@ -50,6 +54,10 @@ class CandidateResult:
     break_even: BreakEven | None = None
     """Measured/forecast break-even against exact+memoization (None for a
     failed candidate, or when exact cost was not measured)."""
+    learning_curve: LearningCurve | None = None
+    """Per-size validation errors and (when the trend supports it) a
+    fitted power law, for cost-to-target forecasts. None when the
+    learning-curve sweep was not requested."""
 
     @property
     def ok(self) -> bool:
@@ -67,6 +75,11 @@ class PreparationReport:
     insufficient: bool = False
     message: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    validation_distribution: str = "observed usage"
+    """Which distribution the held-out errors were measured on. Always
+    "observed usage" until a declared input domain exists (that arrives
+    with active sampling); the "declared input domain" case is not yet
+    evaluated, and the report says so rather than conflating the two."""
 
     # -- selection --------------------------------------------------------
 
@@ -162,6 +175,9 @@ class PreparationReport:
                     lines.append(c.break_even.summary())
             else:
                 lines.append(f"  {c.model_name:<14} FAILED: {c.error}")
+        if any(c.learning_curve is not None for c in self.candidates):
+            lines.append("")
+            lines.append(self.forecast_summary())
         return "\n".join(lines)
 
     def break_even_summary(self, metric: str = "rmse") -> str:
@@ -178,3 +194,76 @@ class PreparationReport:
             f"{best.model_name} [{best.model_id}]:\n"
             + best.break_even.summary()
         )
+
+    # -- cost-to-target forecast -----------------------------------------
+
+    def forecast_table(
+        self,
+        targets: tuple[float, ...] = DEFAULT_FORECAST_TARGETS,
+        metric: str = "nrmse",
+    ) -> list[TargetForecast]:
+        """Best (fewest additional samples) forecast per error target.
+
+        For each target, considers every candidate with a learning curve,
+        classifies it (measured / forecast / unsupported), and returns the
+        strongest evidence available: a measured hit beats a forecast,
+        which beats unsupported; among forecasts, fewer additional samples
+        wins. Requires ``prepare(learning_curve=True)``.
+        """
+        rows: list[TargetForecast] = []
+        rank = {"measured": 0, "forecast": 1, "unsupported": 2}
+        for t in targets:
+            best_row: TargetForecast | None = None
+            for c in self.candidates:
+                if not c.ok or c.learning_curve is None or c.metrics is None:
+                    continue
+                current = getattr(c.metrics, metric)
+                for fc in forecast_targets(c.learning_curve, current, [t]):
+                    if best_row is None:
+                        best_row = fc
+                        continue
+                    better_evidence = rank[fc.evidence] < rank[best_row.evidence]
+                    same_evidence = fc.evidence == best_row.evidence
+                    fewer = (
+                        fc.evidence == "forecast"
+                        and same_evidence
+                        and (fc.additional_samples_lo or 0)
+                        < (best_row.additional_samples_lo or 0)
+                    )
+                    if better_evidence or fewer:
+                        best_row = fc
+            if best_row is None:
+                best_row = TargetForecast(
+                    target=t,
+                    metric=metric,
+                    candidate="—",
+                    evidence="unsupported",
+                    note="no learning curve (run prepare(learning_curve=True))",
+                )
+            rows.append(best_row)
+        return rows
+
+    def forecast_summary(
+        self,
+        targets: tuple[float, ...] = DEFAULT_FORECAST_TARGETS,
+        metric: str = "nrmse",
+    ) -> str:
+        rows = self.forecast_table(targets, metric)
+        lines = [
+            f"Estimated additional cost to meet an error target "
+            f"(validated on {self.validation_distribution} distribution):",
+            f"  {'target':<16}{'candidate':<16}"
+            f"{'add. samples':<16}{'evidence'}",
+        ]
+        for r in rows:
+            tgt = f"{metric}<={r.target:g}"
+            if r.evidence == "measured":
+                add = "0"
+            elif r.evidence == "forecast":
+                add = f"{r.additional_samples_lo}-{r.additional_samples_hi}"
+            else:
+                add = "unknown"
+            lines.append(
+                f"  {tgt:<16}{r.candidate:<16}{add:<16}{r.evidence}"
+            )
+        return "\n".join(lines)

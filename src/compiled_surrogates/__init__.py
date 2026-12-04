@@ -20,6 +20,7 @@ from .decorator import (
     SurrogateFunction,
     surrogate,
 )
+from .learning_curve import LearningCurve, TargetForecast
 from .observations import Observation
 from .registry import Registry
 from .report import CandidateResult, PreparationReport
@@ -36,4 +37,6 @@ __all__ = [
     "CandidateResult",
     "Registry",
     "BreakEven",
+    "LearningCurve",
+    "TargetForecast",
 ]

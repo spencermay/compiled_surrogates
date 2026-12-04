@@ -55,6 +55,7 @@ from .cache import ExactCache
 from .eligibility import BallRegion
 from .features import feature_row, flatten, stack_rows
 from .keys import call_key, identity_digest
+from .learning_curve import fit_learning_curve
 from .models import build_portfolio
 from .observations import Observation, ObservationStore
 from .registry import DEFAULT_ROOT, Registry
@@ -330,6 +331,9 @@ class SurrogateFunction:
         min_samples: int = 8,
         seed: int | None = 0,
         persist: bool = True,
+        learning_curve: bool = False,
+        learning_curve_repeats: int = 3,
+        wall_time_budget_s: float | None = None,
     ) -> PreparationReport:
         """Fit the portfolio on recorded observations and validate.
 
@@ -342,6 +346,15 @@ class SurrogateFunction:
         ``persist`` (default True) writes each successfully fitted
         candidate to the registry so a later process can activate it by id
         without re-preparing. Failed candidates are never persisted.
+
+        ``learning_curve`` (default False) additionally fits each
+        candidate on increasing subsets of the *existing* observations and
+        measures held-out error at each size, so the report can forecast
+        how many more samples a tighter error target would need. This
+        refits models repeatedly, so it is opt-in and bounded by
+        ``wall_time_budget_s`` (a wall-clock cap on the whole sweep; when
+        exceeded the sweep stops and classifies targets from whatever it
+        measured). It generates no new exact evaluations.
 
         ``context`` may carry the live fixed-context objects for the
         declared ``context_params``; in this observed-only iteration they
@@ -397,6 +410,12 @@ class SurrogateFunction:
         )
         p_ood_hist, n_ood_eval = self._historical_ood(Xtr, Xval)
 
+        deadline = (
+            time.perf_counter() + wall_time_budget_s
+            if wall_time_budget_s is not None
+            else None
+        )
+
         run = next(self._prepare_counter)
         candidates: list[CandidateResult] = []
         for mdl in build_portfolio(models):
@@ -408,6 +427,18 @@ class SurrogateFunction:
                 cand.break_even = self._candidate_break_even(
                     cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval
                 )
+                if learning_curve:
+                    cand.learning_curve = fit_learning_curve(
+                        lambda name=mdl.name: build_portfolio([name])[0],
+                        Xtr,
+                        Ytr,
+                        Xval,
+                        Yval,
+                        metric="nrmse",
+                        repeats=learning_curve_repeats,
+                        seed=seed,
+                        deadline=deadline,
+                    )
             candidates.append(cand)
             if cand.ok:
                 self._prepared[model_id] = cand

@@ -33,11 +33,21 @@ MVP complete (items 1–6):
   out-of-distribution rate (best case `p_ood=0` to the measured
   historical rate). Recommends memoization/exact when a surrogate does
   not pay off. A live `ood_fallbacks` counter tracks post-activation
-  drift. Learning-curve / additional-samples forecasts are reported as
-  "insufficient evidence" pending active sampling.
+  drift.
+- Learning-curve cost-to-target forecast (`prepare(learning_curve=True)`,
+  bounded by `wall_time_budget_s`): fits each candidate on increasing
+  subsets of the *existing* observations, fits a power law
+  `E(n) = E∞ + a·n^(−b)` when the trend supports it, and classifies each
+  error target as **measured** (already met), **forecast** (a ranged
+  count of additional samples), or **unsupported** (below the floor, too
+  far to extrapolate, or no trend). `report.forecast_table()` /
+  `forecast_summary()`. Generates no new exact calls. The report labels
+  which distribution the errors were validated on ("observed usage";
+  the declared-domain case awaits active sampling).
 
 Not yet implemented (next iterations): the Gaussian-process / MLP /
-neural models, and active sampling with learning-curve forecasts.
+neural models, and active sampling (acquiring new exact evaluations
+within a declared domain and budget).
 
 ## Setup
 
