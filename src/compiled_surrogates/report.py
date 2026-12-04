@@ -24,6 +24,9 @@ __all__ = ["CandidateResult", "PreparationReport"]
 
 @dataclass
 class CandidateResult:
+    model_id: str
+    """Stable id for this candidate within its preparation run; the handle
+    ``activate`` takes to select a prepared model without refitting."""
     model_name: str
     metrics: Metrics | None
     fit_time_s: float
@@ -32,6 +35,16 @@ class CandidateResult:
     n_validation: int
     error: str | None = None
     """Set when this candidate failed to fit/predict; metrics is then None."""
+    model: Any = field(default=None, repr=False)
+    """The fitted model object (in-memory; serialized by the registry in a
+    later iteration). None for a failed candidate."""
+    train_X: Any = field(default=None, repr=False)
+    """The training feature matrix this candidate was fit on, kept so the
+    eligibility region can be rebuilt at activation."""
+    output_shape: tuple[int, ...] = ()
+    """Shape of one exact output, to reshape flat predictions back."""
+    output_scalar: bool = False
+    """Whether the exact output was a scalar (predict returns a float)."""
 
     @property
     def ok(self) -> bool:
@@ -68,6 +81,13 @@ class PreparationReport:
     def best(self, metric: str = "rmse") -> CandidateResult | None:
         ranked = self.ranked(metric)
         return ranked[0] if ranked else None
+
+    def candidate(self, model_id: str) -> CandidateResult | None:
+        """Look up a candidate by its ``model_id`` (None if not found)."""
+        for c in self.candidates:
+            if c.model_id == model_id:
+                return c
+        return None
 
     # -- acceptance inspection -------------------------------------------
 
@@ -129,7 +149,7 @@ class PreparationReport:
             if c.ok and c.metrics is not None:
                 m = c.metrics
                 lines.append(
-                    f"  {c.model_name:<14} rmse={m.rmse:.4g} "
+                    f"  {c.model_name:<14} [{c.model_id}] rmse={m.rmse:.4g} "
                     f"nrmse={m.nrmse:.4g} max_err={m.max_error:.4g} "
                     f"fit={c.fit_time_s:.3g}s predict={c.predict_time_s:.3g}s"
                 )
