@@ -729,7 +729,7 @@ class SurrogateFunction:
         min_samples: int = 8,
         seed: int | None = 0,
         persist: bool = True,
-        learning_curve: bool = False,
+        learning_curve: bool = True,
         learning_curve_repeats: int = 3,
         wall_time_budget_s: float | None = None,
         auto_compress_outputs: int | None = AUTO_COMPRESS_OUTPUTS_DIM,
@@ -761,7 +761,7 @@ class SurrogateFunction:
         usage distribution. The two are labeled distinctly.
 
         ``persist`` (default True) writes each successfully fitted
-        candidate to the registry. ``learning_curve`` (default False) adds
+        candidate to the registry. ``learning_curve`` (default True) adds
         the cost-to-target forecast sweep (see ``learning_curve.py``).
         Preparation does not activate anything.
 

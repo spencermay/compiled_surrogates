@@ -120,7 +120,7 @@ def diagnose_surrogates(
     max_new_exact_calls: int = 0,
     models: list[Any] | None = None,
     acceptance: dict[str, Any] | None = None,
-    learning_curve: bool = False,
+    learning_curve: bool = True,
     wall_time_budget_s: float | None = None,
     seed: int | None = 0,
 ) -> Diagnosis:
