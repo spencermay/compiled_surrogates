@@ -41,10 +41,11 @@ Evidence classification, per (target, candidate)
 from __future__ import annotations
 
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.optimize import curve_fit
+from scipy.optimize import OptimizeWarning, curve_fit
 
 from .validation import compute_metrics
 
@@ -214,14 +215,20 @@ def _fit_power_law(
     try:
         e0 = float(max(errs.min() * 0.5, 0.0))
         a0 = float(max(errs.max() - e0, 1e-6))
-        popt, _ = curve_fit(
-            _power_law,
-            ns.astype(float),
-            errs.astype(float),
-            p0=[e0, a0, 0.5],
-            bounds=([0.0, 0.0, 0.05], [errs.max(), np.inf, 5.0]),
-            maxfev=10000,
-        )
+        with warnings.catch_warnings():
+            # We use only the fitted parameters, never the covariance, so
+            # "Covariance of the parameters could not be estimated" (raised
+            # on an exact/near-perfect fit or too few distinct sizes) is
+            # benign noise, not a problem with the forecast.
+            warnings.simplefilter("ignore", OptimizeWarning)
+            popt, _ = curve_fit(
+                _power_law,
+                ns.astype(float),
+                errs.astype(float),
+                p0=[e0, a0, 0.5],
+                bounds=([0.0, 0.0, 0.05], [errs.max(), np.inf, 5.0]),
+                maxfev=10000,
+            )
     except Exception:
         return None
     e_inf, a, b = (float(v) for v in popt)
