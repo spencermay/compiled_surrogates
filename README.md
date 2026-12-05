@@ -82,6 +82,16 @@ MVP complete (items 1–6):
   `forecast_summary()`. Generates no new exact calls. The report labels
   which distribution the errors were validated on ("observed usage";
   the declared-domain case awaits active sampling).
+  When output compression is active, the forecast is **compression-aware**:
+  it separates the two error sources — model error (shrinks with data) and
+  the compression floor (shrinks only by keeping more coefficients) —
+  combining them in quadrature, `E(n,k)² = m(n,k)² + c(k)²`, with `c(k)`
+  measured (not fitted, reusing the compressor's own reconstruction
+  curve). The forecast is tiered: when the compression floor is under
+  budget it forecasts samples at the current level; when compression is
+  the binding constraint it forecasts the **joint** tradeoff ("keep k′
+  coefficients AND n′ samples"), with the model error's k-dependence
+  measured by sweeping two compression levels.
 
 - Active sampling (`prepare(data_source="sampled" | "observed+sampled",
   domain=Box(...), max_new_exact_calls=N, wall_time_budget_s=...)`):
@@ -127,11 +137,9 @@ passed positionally or by keyword. Artifact identity folds in only
 choice), so operational tuning (cache size, observation budget) can be
 changed at runtime without orphaning persisted models.
 
-Not yet implemented (next iterations): folding compression error into the
-learning-curve forecast (splitting the error floor into model-vs-
-compression, reusing the compressor sweep's measurements); online GP
-updates (rank-1 / fantasization, via a GPyTorch/BoTorch backend); and
-cross-validated model selection (variance via `sklearn.model_selection`).
+Not yet implemented (next iterations): online GP updates (rank-1 /
+fantasization, via a GPyTorch/BoTorch backend); and cross-validated model
+selection (variance via `sklearn.model_selection`).
 
 ## Setup
 

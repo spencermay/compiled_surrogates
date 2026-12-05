@@ -201,20 +201,54 @@ class CompressionChoice:
     k: int
     reconstruction_nrmse: float
     reason: str
+    recon_curve: list[tuple[int, float]] = None  # type: ignore[assignment]
+    """Measured ``(k, reconstruction_nrmse)`` points for the chosen
+    compressor (from the selection binary search, plus endpoints). Monotone
+    decreasing in k. Reused by the learning curve to forecast the
+    compression-level tradeoff without re-measuring."""
+
+    def recon_at(self, k: int) -> float:
+        """Interpolate the measured reconstruction error at ``k`` coeffs.
+
+        Monotone, so a linear interpolation between the bracketing probes
+        is a faithful estimate; clamps to the endpoints outside the range.
+        """
+        curve = sorted(self.recon_curve or [])
+        if not curve:
+            return self.reconstruction_nrmse
+        ks = [c[0] for c in curve]
+        errs = [c[1] for c in curve]
+        if k <= ks[0]:
+            return errs[0]
+        if k >= ks[-1]:
+            return errs[-1]
+        return float(np.interp(k, ks, errs))
+
+    def k_for_recon(self, max_recon: float) -> int | None:
+        """Fewest coefficients whose measured reconstruction error is
+        <= ``max_recon``, or None if even the finest probe cannot."""
+        curve = sorted(self.recon_curve or [])
+        for k, err in curve:
+            if err <= max_recon:
+                return k
+        return None
 
 
 def _smallest_k_within(
     comp: Compressor, Y: np.ndarray, max_recon_nrmse: float
-) -> tuple[int, float]:
+) -> tuple[int, float, list[tuple[int, float]]]:
     """Binary-search the fewest coefficients whose reconstruction nRMSE is
-    <= ``max_recon_nrmse``. Returns (k, achieved_nrmse). Falls back to
+    <= ``max_recon_nrmse``. Returns (k, achieved_nrmse, probes) where
+    ``probes`` are the measured (k, nrmse) points visited. Falls back to
     max_k if even that cannot meet the bound."""
     lo, hi = 1, comp.max_k
     best_k, best_err = comp.max_k, None
+    probes: dict[int, float] = {}
     while lo <= hi:
         mid = (lo + hi) // 2
         comp.set_k(mid)
         err = comp.reconstruction_nrmse(Y)
+        probes[mid] = err
         if err <= max_recon_nrmse:
             best_k, best_err = mid, err
             hi = mid - 1  # try fewer
@@ -223,7 +257,14 @@ def _smallest_k_within(
     comp.set_k(best_k)
     if best_err is None:
         best_err = comp.reconstruction_nrmse(Y)
-    return best_k, best_err
+        probes[best_k] = best_err
+    # Add the extremes so the curve spans the usable range.
+    for k_extra in (1, comp.max_k):
+        if k_extra not in probes:
+            comp.set_k(k_extra)
+            probes[k_extra] = comp.reconstruction_nrmse(Y)
+    comp.set_k(best_k)
+    return best_k, best_err, sorted(probes.items())
 
 
 def select_compressor(
@@ -259,7 +300,7 @@ def select_compressor(
 
     best: CompressionChoice | None = None
     for comp in candidates:
-        k, err = _smallest_k_within(comp, Y_eval, max_recon)
+        k, err, probes = _smallest_k_within(comp, Y_eval, max_recon)
         # Only worth compressing if it actually shrinks the target.
         if err <= max_recon and k < t:
             cand = CompressionChoice(
@@ -270,6 +311,7 @@ def select_compressor(
                     f"{comp.name}: {k}/{t} coeffs, recon nRMSE={err:.3g} "
                     f"<= alpha*target={max_recon:.3g}"
                 ),
+                recon_curve=probes,
             )
             if best is None or cand.k < best.k:
                 best = cand
@@ -283,5 +325,6 @@ def select_compressor(
                 "no compressor met alpha*target with fewer coeffs; "
                 "using the full output"
             ),
+            recon_curve=[],
         )
     return best

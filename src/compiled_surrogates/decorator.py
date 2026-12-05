@@ -718,6 +718,10 @@ class SurrogateFunction:
                         "data_source='observed' from native-shaped inputs"
                     )
                 mdl.set_input_shapes(in_shapes)
+            base_mdl = mdl  # the uncompressed inner model
+            make_compressed_factory = None
+            if mdl.needs_input_shapes:
+                pass
             elif compress_choice is not None and (
                 compress_choice.compressor is not None
             ):
@@ -727,8 +731,21 @@ class SurrogateFunction:
                 import copy
 
                 mdl = CompressedOutputModel(
-                    mdl, copy.deepcopy(compress_choice.compressor)
+                    base_mdl, copy.deepcopy(compress_choice.compressor)
                 )
+
+                def make_compressed_factory(k, _base=base_mdl, _choice=compress_choice):
+                    # Build a fresh inner model wrapped at compression
+                    # level k, for the learning curve's two-level sweep.
+                    def factory():
+                        import copy as _copy
+
+                        comp = _copy.deepcopy(_choice.compressor)
+                        comp.set_k(k)
+                        return CompressedOutputModel(_base.fresh(), comp)
+
+                    return factory
+
             model_id = f"{self.identity}:{mdl.name}:r{run}"
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
@@ -753,6 +770,8 @@ class SurrogateFunction:
                         repeats=learning_curve_repeats,
                         seed=seed,
                         deadline=deadline,
+                        compression=compress_choice,
+                        make_compressed_factory=make_compressed_factory,
                     )
             candidates.append(cand)
             if cand.ok:
