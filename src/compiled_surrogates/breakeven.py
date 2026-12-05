@@ -86,6 +86,26 @@ class BreakEven:
     def pays_off_best_case(self) -> bool:
         return self.breakeven_calls_best is not None
 
+    def with_extra_prep(self, additional_prep_s: float) -> "BreakEven":
+        """Break-even recomputed with extra one-time preparation cost.
+
+        Used by the cost-to-target forecast: reaching a tighter target
+        needs more samples, which cost more to gather and fit, so the
+        break-even must amortize ``prep_cost_s + additional_prep_s`` rather
+        than the current prep alone. Per-call costs are unchanged (training
+        size barely affects prediction cost), so only the numerator grows
+        -- the honest break-even at the target is therefore larger than the
+        current one.
+        """
+        return compute_break_even(
+            c_exact=self.c_exact,
+            c_pred=self.c_pred,
+            prep_cost_s=self.prep_cost_s + max(0.0, additional_prep_s),
+            repeat_rate=self.repeat_rate,
+            p_ood_hist=self.p_ood_hist,
+            n_ood_eval=self.n_ood_eval,
+        )
+
     def breakeven_phrase(self) -> str:
         """Compact break-even cell, leading with the conservative figure.
 

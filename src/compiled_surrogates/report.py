@@ -299,18 +299,37 @@ class PreparationReport:
         a 'measured' row needs no extra samples, so its extra prep is 0.
         """
         be = cand.break_even
-        row.pays_off = None if be is None else be.pays_off_best_case
-        row.breakeven_phrase = None if be is None else be.breakeven_phrase()
+        if be is None:
+            row.pays_off = None
+            row.breakeven_phrase = None
+            return
+
         if row.evidence == "measured":
+            # Target already met: no extra samples, break-even as measured.
             row.additional_prep_time_lo_s = 0.0
             row.additional_prep_time_hi_s = 0.0
+            row.pays_off = be.pays_off_best_case
+            row.breakeven_phrase = be.breakeven_phrase()
             return
-        if row.evidence == "forecast" and cand.n_train:
-            per_sample = cand.fit_time_s / max(1, cand.n_train)
-            lo = (row.additional_samples_lo or 0) * per_sample
-            hi = (row.additional_samples_hi or 0) * per_sample
-            row.additional_prep_time_lo_s = lo
-            row.additional_prep_time_hi_s = hi
+
+        if row.evidence != "forecast":
+            # Unsupported: no forecastable path to the target, so there is
+            # no meaningful break-even or prep estimate to report.
+            return
+
+        # Forecast: reaching the target needs more samples, which cost more
+        # to gather and fit. Fold that additional preparation into the
+        # break-even so the reported figure is the break-even *at the
+        # target*, consistent with the add.samples / add.prep columns.
+        per_sample = cand.fit_time_s / max(1, cand.n_train)
+        add_lo = (row.additional_samples_lo or 0) * per_sample
+        add_hi = (row.additional_samples_hi or 0) * per_sample
+        row.additional_prep_time_lo_s = add_lo
+        row.additional_prep_time_hi_s = add_hi
+        # Use the upper (conservative) additional prep for the break-even.
+        be_at_target = be.with_extra_prep(add_hi)
+        row.pays_off = be_at_target.pays_off_best_case
+        row.breakeven_phrase = be_at_target.breakeven_phrase()
 
     def forecast_summary(
         self,

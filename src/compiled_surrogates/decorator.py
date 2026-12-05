@@ -101,6 +101,21 @@ def _breakeven_phrase(be) -> str:
     return "n/a" if be is None else be.breakeven_phrase()
 
 
+def _candidate_breakeven_cell(cand, target: float) -> str:
+    """Break-even cell for the candidate table, gated on the error target.
+
+    A candidate that meets the target shows its break-even (future calls
+    after activation to repay prep). A candidate below the target cannot be
+    activated as-is, so its break-even is not meaningful here; it points to
+    the forecast table, which shows what reaching the target would take.
+    """
+    if cand.metrics is None:
+        return "n/a"
+    if cand.metrics.nrmse > target:
+        return "see forecast (below target)"
+    return _breakeven_phrase(cand.break_even)
+
+
 @dataclass
 class MemoizationPolicy:
     max_entries: int = 256
@@ -170,6 +185,10 @@ class ReviewPolicy:
     learning_curve: bool = False
     """Include learning-curve forecasts in the first report (the prompt
     can also compute them on demand)."""
+    error_target: float = 0.05
+    """Target normalized RMSE. The candidate table reports each model's
+    break-even *to reach this target*, and marks models that do not yet
+    meet it."""
 
 
 @dataclass
@@ -626,23 +645,34 @@ class SurrogateFunction:
         """
         _input = _input or input
         _print = _print or print
+        target = self.review.error_target if self.review else 0.05
         candidates = report.ranked(metric="nrmse")
         while True:
-            _print("\n" + "=" * 60)
+            _print("\n" + "=" * 70)
             _print(report.summary())
-            _print("=" * 60)
-            _print("Candidates (best first):")
+            _print("=" * 70)
+            n_obs = report.n_observations
             _print(
-                f"  {'#':<4}{'model':<20}{'nrmse':<12}{'fit':<10}"
-                f"{'predict':<11}{'break-even'}"
+                f"Candidates (best first), nrmse on {n_obs} observations "
+                "so far:"
+            )
+            _print(
+                f"  {'#':<4}{'model':<20}{'nrmse':<11}{'fit':<9}"
+                f"{'predict':<10}{'break-even'}"
             )
             for i, c in enumerate(candidates, 1):
                 _print(f"  {'[' + str(i) + ']':<4}{c.model_name:<20}"
-                       f"{c.metrics.nrmse:<12.4g}{c.fit_time_s:<10.3g}"
-                       f"{c.predict_time_s:<11.3g}"
-                       f"{_breakeven_phrase(c.break_even)}")
-            _print("  (break-even = future calls after activation to repay "
-                   "preparation vs. exact+memoization)")
+                       f"{c.metrics.nrmse:<11.4g}{c.fit_time_s:<9.3g}"
+                       f"{c.predict_time_s:<10.3g}"
+                       f"{_candidate_breakeven_cell(c, target)}")
+            _print(
+                f"  break-even = future calls after activation to repay "
+                f"prep, to reach nrmse<={target:g}"
+            )
+            _print(
+                "  (models below the target: see the forecast table for "
+                "what reaching it would take)"
+            )
             has_lc = any(c.learning_curve is not None for c in candidates)
             lc_opt = "" if has_lc else " | L=learning-curve forecast"
             prompt = (

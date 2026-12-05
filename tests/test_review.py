@@ -158,6 +158,44 @@ def test_review_counts_all_calls_including_cache_hits(monkeypatch):
     assert fired["n"] == 1  # fired on the 20th call (hits count)
 
 
+def test_candidate_cell_gates_on_target():
+    from compiled_surrogates.decorator import _candidate_breakeven_cell
+
+    @surrogate(version="v1")
+    def f(x, y):
+        import time
+
+        time.sleep(0.002)
+        return np.sin(1.5 * x) * np.cos(1.2 * y)
+
+    rng = np.random.default_rng(0)
+    for a, b in rng.uniform(-3, 3, size=(160, 2)):
+        f(float(a), float(b))
+    rep = f.prepare(seed=0, learning_curve=False)
+    for c in rep.ranked(metric="nrmse"):
+        cell = _candidate_breakeven_cell(c, target=0.05)
+        if c.metrics.nrmse > 0.05:
+            assert cell == "see forecast (below target)"
+        else:
+            # meets target -> a real break-even phrase, not the pointer
+            assert "see forecast" not in cell
+
+
+def test_forecast_breakeven_recomputed_with_extra_prep():
+    from compiled_surrogates.breakeven import compute_break_even
+
+    be = compute_break_even(
+        c_exact=1.0, c_pred=0.1, prep_cost_s=1.0,
+        repeat_rate=0.0, p_ood_hist=0.0, n_ood_eval=50,
+    )
+    # baseline 1.0, surrogate 0.1 -> margin 0.9; prep 1.0 -> ~1.11 calls
+    base = be.breakeven_calls_best
+    # fold in 9.0s extra prep -> numerator 10.0 -> ~11.1 calls (10x more)
+    more = be.with_extra_prep(9.0).breakeven_calls_best
+    assert more > base
+    assert np.isclose(more, base * 10.0, rtol=1e-6)
+
+
 def test_no_review_by_default():
     @surrogate(version="v1")
     def f(x):
