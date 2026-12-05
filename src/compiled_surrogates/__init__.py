@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from .breakeven import BreakEven
 from .decorator import (
+    AutoPolicy,
     MemoizationPolicy,
     ObservationPolicy,
     SurrogateFunction,
@@ -40,6 +41,7 @@ __all__ = [
     "SurrogateFunction",
     "MemoizationPolicy",
     "ObservationPolicy",
+    "AutoPolicy",
     "Observation",
     "PreparationReport",
     "CandidateResult",

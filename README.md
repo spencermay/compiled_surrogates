@@ -68,6 +68,19 @@ MVP complete (items 1–6):
   is a `(low, high)` pair, a vector bound is a list of per-component pairs
   (`Box(theta=[(-2,2),(0,1),(-5,5)], t=(0,10))`).
 
+- Live automation (`@surrogate(automation=AutoPolicy(...))`, off by
+  default), driven synchronously from each call — no background threads:
+  - **auto-preparation** re-runs `prepare` after `prepare_every` new exact
+    observations (observed data only; generates no new exact calls);
+  - **auto-activation** is a *separate* switch — it activates the best
+    candidate only when a configured `acceptance` policy passes;
+  - **post-activation audits** re-evaluate the exact function every
+    `audit_every` surrogate-served calls, record a fresh observation
+    (`provenance="audit"`), track the discrepancy, and return the exact
+    value for that call; audit cost counts toward break-even.
+  Every piece is opt-in, budgeted (`prepare_budget_s`), and fail-closed:
+  an automation error is counted and swallowed, never breaking the user's
+  call. `fn.automation_info()` reports activity.
 - One-shot diagnosis (`diagnose_surrogates(fn, ...)` or `fn.diagnose(...)`):
   orchestrates prepare → validation → break-even into a single **verdict**
   — `use_surrogate` (meets the target *and* pays off), `use_memoization`
@@ -87,13 +100,11 @@ passed positionally or by keyword. Artifact identity folds in only
 choice), so operational tuning (cache size, observation budget) can be
 changed at runtime without orphaning persisted models.
 
-Not yet implemented (next iterations): the *live* automation triad
-(automatic preparation on accumulated observations, automatic activation
-gated by an acceptance policy, post-activation exact audits); a
-convolutional model (needs structured/grid inputs); larger-parameter-space
-inputs; output compression (PCA / wavelets with reconstruction loss); and
-online GP updates (rank-1 / fantasization, via a GPyTorch/BoTorch
-backend).
+Not yet implemented (next iterations): a convolutional model (needs
+structured/grid inputs); larger-parameter-space inputs; output
+compression (PCA / wavelets with reconstruction loss); online GP updates
+(rank-1 / fantasization, via a GPyTorch/BoTorch backend); and
+cross-validated model selection (variance via `sklearn.model_selection`).
 
 ## Setup
 

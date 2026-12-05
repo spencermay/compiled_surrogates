@@ -80,7 +80,12 @@ __all__ = [
     "SurrogateFunction",
     "MemoizationPolicy",
     "ObservationPolicy",
+    "AutoPolicy",
 ]
+
+
+_NO_AUDIT = object()
+"""Sentinel: this surrogate-served call was not audited."""
 
 
 @dataclass
@@ -93,6 +98,38 @@ class ObservationPolicy:
     max_samples: int = 2_000
     retention: str = "reservoir"
     seed: int | None = None
+
+
+@dataclass
+class AutoPolicy:
+    """Opt-in live automation, driven synchronously from each call.
+
+    All automation is off by default; a wrapped function behaves exactly
+    as the manual API unless an ``AutoPolicy`` turns a piece on. The three
+    pieces are independent switches, per the design brief:
+
+    * ``prepare_every`` -- after this many *new exact observations*
+      accumulate, re-run ``prepare`` inline (observed data only; it never
+      generates new exact calls). None disables auto-preparation.
+    * ``acceptance`` -- when set, auto-*activate* the best candidate after
+      an auto-prep **only if** ``report.accepted(**acceptance)`` passes.
+      None means never switch automatically, even when auto-prep runs.
+      This is a separate switch from ``prepare_every``.
+    * ``audit_every`` -- once a surrogate is active, every this-many
+      surrogate-served calls, also evaluate the exact function to get a
+      fresh error measurement (recorded with ``provenance="audit"``). Its
+      cost is counted. None disables audits.
+
+    ``prepare_budget_s`` caps each auto-prep's wall time. ``min_samples``
+    is the floor below which auto-prep does nothing. Failures in any piece
+    are caught and never propagate into the user's call (fail-closed).
+    """
+
+    prepare_every: int | None = None
+    acceptance: dict[str, Any] | None = None
+    audit_every: int | None = None
+    prepare_budget_s: float | None = None
+    min_samples: int = 8
 
 
 @dataclass
@@ -128,6 +165,19 @@ class _Stats:
     real counterpart to the historical estimate in the break-even
     forecast, and a direct signal of input-distribution shift."""
     exact_cost_s: float = 0.0
+    # -- automation counters --
+    auto_preps: int = 0
+    """Successful auto-preparations run."""
+    auto_activations: int = 0
+    """Times auto-activation switched the active model."""
+    audits: int = 0
+    """Post-activation exact audits performed."""
+    audit_cost_s: float = 0.0
+    """Total wall time spent on audit exact evaluations."""
+    audit_error_sum: float = 0.0
+    """Sum of absolute audit errors |surrogate_pred - exact|."""
+    automation_failures: int = 0
+    """Auto-prep/audit attempts that raised and were swallowed."""
 
     def mean_exact_cost_s(self) -> float:
         return self.exact_cost_s / self.exact_evals if self.exact_evals else 0.0
@@ -137,6 +187,10 @@ class _Stats:
         call has been routed yet."""
         routed = self.surrogate_hits + self.ood_fallbacks
         return self.ood_fallbacks / routed if routed else None
+
+    def mean_audit_error(self) -> float | None:
+        """Mean absolute audit error, or None if no audits have run."""
+        return self.audit_error_sum / self.audits if self.audits else None
 
 
 class SurrogateFunction:
@@ -153,6 +207,7 @@ class SurrogateFunction:
         observe: ObservationPolicy | None = None,
         model: str = "auto",
         activation: str = "manual",
+        automation: "AutoPolicy | None" = None,
         cache_dir: str | Path = DEFAULT_ROOT,
     ) -> None:
         if not deterministic:
@@ -215,6 +270,16 @@ class SurrogateFunction:
         self._prepared: dict[str, CandidateResult] = {}
         # Persistent store so prepared models survive this process.
         self.registry = Registry(cache_dir)
+
+        # Live automation (all off unless an AutoPolicy enables a piece).
+        self.automation = automation
+        # New exact observations since the last auto-prep, and surrogate
+        # hits since the last audit -- the call-driven trigger counters.
+        self._obs_since_prep = 0
+        self._hits_since_audit = 0
+        # Reentrancy guard: audits and auto-preps call the exact function
+        # and prepare(), which must not recursively trigger automation.
+        self._in_automation = False
 
     def _validate_context_params(self) -> None:
         params = set(self._signature.parameters)
@@ -280,16 +345,35 @@ class SurrogateFunction:
             if self._active.region.contains_one(x):
                 pred = self._active.model.predict(x.reshape(1, -1))
                 self.stats.surrogate_hits += 1
+                surrogate_value = self._unflatten_output(pred)
                 # A surrogate value is not an exact result: it is neither
                 # cached (the cache holds exact results) nor recorded as a
                 # training label.
-                return self._unflatten_output(pred)
+                audited = self._maybe_audit(
+                    args, kwargs, varying_args, varying_kwargs, key,
+                    surrogate_value,
+                )
+                # On an audit we computed the exact value; return it (it is
+                # correct) rather than the approximation.
+                return audited if audited is not _NO_AUDIT else surrogate_value
             # Active surrogate, but this input is outside its region: a
             # measured out-of-distribution event. It falls through to
             # exact execution below and is counted as drift.
             self.stats.ood_fallbacks += 1
 
         # Stage 3: exact evaluation + record.
+        result = self._exact_and_record(
+            args, kwargs, varying_args, varying_kwargs, key,
+            provenance="observed",
+        )
+        self._maybe_auto_prepare()
+        return result
+
+    # -- exact evaluation + recording ------------------------------------
+
+    def _exact_and_record(
+        self, args, kwargs, varying_args, varying_kwargs, key, *, provenance
+    ) -> Any:
         start = time.perf_counter()
         result = self._func(*args, **kwargs)
         cost_s = time.perf_counter() - start
@@ -307,10 +391,123 @@ class SurrogateFunction:
                 kwargs=s_kwargs,
                 output=s_result,
                 cost_s=cost_s,
-                provenance="observed",
+                provenance=provenance,
             )
         )
+        # Every new exact label counts toward the next auto-prep trigger,
+        # whether it came from ordinary use or an audit.
+        self._obs_since_prep += 1
         return result
+
+    # -- live automation --------------------------------------------------
+
+    def _maybe_audit(
+        self, args, kwargs, varying_args, varying_kwargs, key, surrogate_value
+    ) -> Any:
+        """Possibly run an exact audit of a surrogate-served call.
+
+        Returns the fresh exact value when an audit ran (so the caller
+        returns the truth), else ``_NO_AUDIT``. Fail-closed: any error is
+        swallowed and the surrogate value stands. Never nests inside
+        another automation action.
+        """
+        pol = self.automation
+        if (
+            pol is None
+            or pol.audit_every is None
+            or self._in_automation
+        ):
+            return _NO_AUDIT
+        self._hits_since_audit += 1
+        if self._hits_since_audit < pol.audit_every:
+            return _NO_AUDIT
+
+        self._hits_since_audit = 0
+        self._in_automation = True
+        try:
+            t0 = time.perf_counter()
+            exact = self._exact_and_record(
+                args, kwargs, varying_args, varying_kwargs, key,
+                provenance="audit",
+            )
+            self.stats.audits += 1
+            self.stats.audit_cost_s += time.perf_counter() - t0
+            # Record the discrepancy between what the surrogate predicted
+            # and the fresh exact value (max abs over outputs).
+            err = float(
+                np.max(
+                    np.abs(
+                        np.asarray(exact, dtype=float)
+                        - np.asarray(surrogate_value, dtype=float)
+                    )
+                )
+            )
+            self.stats.audit_error_sum += err
+            # An audit adds a fresh exact label, which may trip auto-prep.
+            self._maybe_auto_prepare()
+            return exact
+        except Exception:
+            self.stats.automation_failures += 1
+            return _NO_AUDIT
+        finally:
+            self._in_automation = False
+
+    def _maybe_auto_prepare(self) -> None:
+        """Possibly re-prepare (and maybe auto-activate) from new data.
+
+        Triggered once enough new exact observations have accumulated.
+        Fail-closed: errors are swallowed and the active model is left
+        untouched. Never nests inside another automation action.
+        """
+        pol = self.automation
+        if (
+            pol is None
+            or pol.prepare_every is None
+            or self._in_automation
+        ):
+            return
+        if self._obs_since_prep < pol.prepare_every:
+            return
+        if len(self._observations) < pol.min_samples:
+            return
+
+        self._obs_since_prep = 0
+        self._in_automation = True
+        try:
+            report = self.prepare(
+                wall_time_budget_s=pol.prepare_budget_s,
+                persist=True,
+            )
+            if report.insufficient:
+                return
+            self.stats.auto_preps += 1
+            # Auto-activation is a separate switch: only when an acceptance
+            # policy is configured and passes.
+            if pol.acceptance is not None and report.accepted(
+                **pol.acceptance
+            ):
+                metric = pol.acceptance.get("metric", "rmse")
+                best = report.best(metric=metric)
+                if best is not None and best.model_id != self.active_model_id:
+                    self.activate(best.model_id)
+                    self.stats.auto_activations += 1
+        except Exception:
+            self.stats.automation_failures += 1
+        finally:
+            self._in_automation = False
+
+    def automation_info(self) -> dict[str, Any]:
+        """Snapshot of automation activity for inspection/reporting."""
+        return {
+            "enabled": self.automation is not None,
+            "auto_preps": self.stats.auto_preps,
+            "auto_activations": self.stats.auto_activations,
+            "audits": self.stats.audits,
+            "audit_cost_s": self.stats.audit_cost_s,
+            "mean_audit_error": self.stats.mean_audit_error(),
+            "automation_failures": self.stats.automation_failures,
+            "obs_since_prep": self._obs_since_prep,
+        }
 
     def _maybe_snapshot(
         self, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any
@@ -919,6 +1116,7 @@ def surrogate(
     observe: ObservationPolicy | None = None,
     model: str = "auto",
     activation: str = "manual",
+    automation: AutoPolicy | None = None,
     cache_dir: str | Path = DEFAULT_ROOT,
 ) -> Callable[[Callable[..., Any]], SurrogateFunction]:
     """Wrap a deterministic numerical function.
@@ -943,6 +1141,7 @@ def surrogate(
             observe=observe,
             model=model,
             activation=activation,
+            automation=automation,
             cache_dir=cache_dir,
         )
 
