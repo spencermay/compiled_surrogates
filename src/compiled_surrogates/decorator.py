@@ -489,7 +489,7 @@ class SurrogateFunction:
                 )
                 if learning_curve:
                     cand.learning_curve = fit_learning_curve(
-                        lambda name=mdl.name: build_portfolio([name])[0][0],
+                        mdl.fresh,  # backend-agnostic unfitted-copy factory
                         Xtr,
                         Ytr,
                         Xval,

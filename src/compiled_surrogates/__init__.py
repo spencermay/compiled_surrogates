@@ -22,6 +22,7 @@ from .decorator import (
 )
 from .domain import Box
 from .learning_curve import LearningCurve, TargetForecast
+from .models import SklearnModel, SurrogateModel, as_surrogate_model
 from .observations import Observation
 from .registry import Registry
 from .report import CandidateResult, PreparationReport
@@ -41,4 +42,7 @@ __all__ = [
     "LearningCurve",
     "TargetForecast",
     "Box",
+    "SurrogateModel",
+    "SklearnModel",
+    "as_surrogate_model",
 ]

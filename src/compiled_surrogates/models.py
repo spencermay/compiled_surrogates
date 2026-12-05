@@ -1,42 +1,51 @@
-"""The surrogate-model portfolio.
+"""Surrogate models and the backend-agnostic model protocol.
 
-Each candidate wraps an existing library estimator behind one small common
-interface (``fit`` / ``predict``), so preparation can treat them
-uniformly and so swapping a backend later (e.g. a GPyTorch GP for online
-rank-1 updates) is a change in one class, not in the pipeline:
+A *surrogate model*, to this project, is anything satisfying a small
+protocol expressed in NumPy -- deliberately **not** the scikit-learn
+estimator API, so that any backend (scikit-learn, xgboost, a PyTorch or
+JAX model behind an adapter) can play:
 
-* ``PolynomialModel`` -- linear/polynomial baseline (ridge on polynomial
-  features). Cheap; a sensible floor.
-* ``RBFModel`` -- radial-basis interpolator/smoother
-  (``scipy.interpolate.RBFInterpolator``). Smooth low-dimensional fits.
-* ``TreeEnsembleModel`` -- random forest. Non-smooth / piecewise
-  responses, little tuning.
-* ``GaussianProcessModel`` -- ``sklearn`` GP regression. Strong with few
-  samples in low dimension, with calibrated smoothness. Gated to small
-  input dimension and sample count (see ``build_portfolio``): GPs scale as
-  O(n^3) in samples and their kernels weaken as dimension grows.
-* ``MLPModel`` -- ``sklearn`` multilayer perceptron. A small neural
+* ``fit(X, Y) -> self``   -- X is (n, d), Y is (n, t); both NumPy arrays.
+* ``predict(X) -> array`` -- returns (n, t).
+* ``fresh() -> model``    -- an unfitted copy, so preparation and the
+  learning-curve sweep can refit without leaking state between runs.
+* ``name``                -- a stable identifier.
+
+``SurrogateModel`` is the base implementing the NumPy-level Y-reshaping
+(accept 1-D or 2-D targets, predict back in the same shape); backends
+subclass it or are adapted into it. ``SklearnModel`` is the adapter for
+scikit-learn-protocol estimators (anything that is a
+``sklearn.base.BaseEstimator`` -- which includes xgboost, lightgbm, and
+skorch, since they subclass it). A future ``TorchModel`` would be another
+adapter, converting tensors at the boundary, with no change to the core.
+
+Built-in portfolio (each wraps a library estimator through this protocol):
+
+* ``PolynomialModel`` -- ridge on polynomial features. Cheap floor.
+* ``RBFModel`` -- scipy radial-basis interpolator. Smooth low-dim fits.
+* ``TreeEnsembleModel`` -- random forest. Non-smooth / piecewise.
+* ``GaussianProcessModel`` -- scikit-learn GP. Strong with few samples in
+  low dimension; gated to small input dimension and sample count.
+* ``MLPModel`` -- scikit-learn multilayer perceptron. Small neural
   baseline for flat parameter vectors.
 
-Each model maps a feature matrix ``X`` (n_samples x n_features) to a
-target matrix ``Y`` (n_samples x n_targets). Multi-output targets are
-supported so scalar and small-vector outputs both work; large-output
-compression (e.g. PCA / wavelets with reconstruction loss) is a later
-concern.
-
-A convolutional model is intentionally absent: a CNN needs structured
-(grid/sequence) inputs to convolve over, which the current flat-vector
-parameter inputs do not provide. It arrives when structured inputs do.
+Multi-output targets are supported (scalar and small-vector outputs);
+large-output compression (PCA / wavelets with reconstruction loss) is a
+later concern. A convolutional model is intentionally absent: a CNN needs
+structured (grid/sequence) inputs, which flat parameter vectors do not
+provide.
 """
 
 from __future__ import annotations
 
+import copy
 import warnings
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 from scipy.interpolate import RBFInterpolator
+from sklearn.base import BaseEstimator, clone
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
@@ -48,11 +57,13 @@ from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
 __all__ = [
     "SurrogateModel",
+    "SklearnModel",
     "PolynomialModel",
     "RBFModel",
     "TreeEnsembleModel",
     "GaussianProcessModel",
     "MLPModel",
+    "as_surrogate_model",
     "default_portfolio",
     "build_portfolio",
     "GP_MAX_DIM",
@@ -67,11 +78,12 @@ GP_MAX_SAMPLES = 2000
 
 
 class SurrogateModel:
-    """Common interface for a fittable, predictable surrogate.
+    """Base for a fittable, predictable surrogate (the model protocol).
 
-    Subclasses set ``name`` and implement ``_fit`` and ``_predict``. ``Y``
-    is always 2-D (n_samples x n_targets) internally; callers may pass a
-    1-D target and get 1-D predictions back.
+    Subclasses set ``name``, implement ``_fit`` / ``_predict`` on a 2-D
+    ``Y``, and implement ``fresh`` to return an unfitted copy. The base
+    handles the NumPy-level target reshaping so 1-D and 2-D targets both
+    work and predictions come back in the caller's shape.
     """
 
     name: str = "base"
@@ -100,6 +112,20 @@ class SurrogateModel:
             return Y.reshape(-1)
         return Y
 
+    def fresh(self) -> "SurrogateModel":
+        """Return an unfitted copy of this model (for refitting).
+
+        Default implementation reconstructs from the keyword arguments the
+        subclass records in ``self._init_kwargs``; subclasses with simple
+        ``__init__`` signatures get this for free by calling
+        ``self._remember(...)`` in their ``__init__``.
+        """
+        return type(self)(**getattr(self, "_init_kwargs", {}))
+
+    def _remember(self, **kwargs: Any) -> None:
+        """Record constructor kwargs so ``fresh`` can rebuild the model."""
+        self._init_kwargs = kwargs
+
     # subclass hooks
     def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:  # pragma: no cover
         raise NotImplementedError
@@ -108,11 +134,76 @@ class SurrogateModel:
         raise NotImplementedError
 
 
+class SklearnModel(SurrogateModel):
+    """Adapter for a scikit-learn-protocol estimator.
+
+    Wraps any estimator following the scikit-learn API (a
+    ``BaseEstimator``, which includes xgboost / lightgbm / skorch).
+    ``fresh`` uses ``sklearn.clone`` to get an unfitted copy with the same
+    hyperparameters, falling back to ``deepcopy`` for estimators that are
+    clonable in practice but not strictly API-conformant. The estimator
+    may be given as an instance (cloned each ``fresh``) or a zero-arg
+    factory (called each ``fresh``).
+
+    This class is the *only* place the scikit-learn estimator API is
+    assumed; the rest of the system speaks the NumPy model protocol.
+    """
+
+    def __init__(
+        self,
+        estimator: Any,
+        *,
+        name: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._estimator_spec = estimator
+        self.name = name or self._derive_name(estimator)
+
+    @staticmethod
+    def _derive_name(estimator: Any) -> str:
+        if callable(estimator) and not isinstance(estimator, BaseEstimator):
+            # a factory: name after what it builds, if cheap to introspect
+            return getattr(estimator, "__name__", "sklearn_model")
+        return type(estimator).__name__
+
+    def _new_estimator(self) -> Any:
+        spec = self._estimator_spec
+        if isinstance(spec, BaseEstimator):
+            try:
+                return clone(spec)
+            except Exception:
+                return copy.deepcopy(spec)
+        if callable(spec):  # zero-arg factory
+            return spec()
+        raise TypeError(
+            "SklearnModel needs a scikit-learn estimator instance or a "
+            f"zero-arg factory; got {type(spec).__name__}"
+        )
+
+    def fresh(self) -> "SklearnModel":
+        return SklearnModel(self._estimator_spec, name=self.name)
+
+    def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:
+        self._est = self._new_estimator()
+        # Single-target: pass 1-D y, which every regressor accepts; keep
+        # 2-D for multi-target and let the estimator raise if it cannot do
+        # multi-output (that surfaces as a graceful candidate failure).
+        self._single = Y.shape[1] == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=ConvergenceWarning)
+            self._est.fit(X, Y.ravel() if self._single else Y)
+
+    def _predict(self, X: np.ndarray) -> np.ndarray:
+        pred = self._est.predict(X)
+        return np.asarray(pred, dtype=float).reshape(X.shape[0], -1)
+
+
 class PolynomialModel(SurrogateModel):
     name = "polynomial"
 
     def __init__(self, degree: int = 2, alpha: float = 1e-6) -> None:
         super().__init__()
+        self._remember(degree=degree, alpha=alpha)
         self.degree = degree
         self.alpha = alpha
 
@@ -134,6 +225,7 @@ class RBFModel(SurrogateModel):
 
     def __init__(self, kernel: str = "thin_plate_spline", smoothing: float = 0.0) -> None:
         super().__init__()
+        self._remember(kernel=kernel, smoothing=smoothing)
         self.kernel = kernel
         self.smoothing = smoothing
 
@@ -160,6 +252,7 @@ class TreeEnsembleModel(SurrogateModel):
         self, n_estimators: int = 200, random_state: int | None = 0
     ) -> None:
         super().__init__()
+        self._remember(n_estimators=n_estimators, random_state=random_state)
         self.n_estimators = n_estimators
         self.random_state = random_state
 
@@ -182,6 +275,7 @@ class GaussianProcessModel(SurrogateModel):
 
     def __init__(self, random_state: int | None = 0, n_restarts: int = 2) -> None:
         super().__init__()
+        self._remember(random_state=random_state, n_restarts=n_restarts)
         self.random_state = random_state
         self.n_restarts = n_restarts
 
@@ -228,6 +322,11 @@ class MLPModel(SurrogateModel):
         random_state: int | None = 0,
     ) -> None:
         super().__init__()
+        self._remember(
+            hidden_layer_sizes=hidden_layer_sizes,
+            max_iter=max_iter,
+            random_state=random_state,
+        )
         self.hidden_layer_sizes = hidden_layer_sizes
         self.max_iter = max_iter
         self.random_state = random_state
@@ -253,8 +352,8 @@ class MLPModel(SurrogateModel):
         return np.asarray(pred, dtype=float).reshape(X.shape[0], -1)
 
 
-# A factory per model keeps the registry free of fitted state and makes
-# each preparation run build fresh instances.
+# A factory per built-in name. Fresh instances keep fitted state out of
+# the portfolio registry.
 _FACTORIES: dict[str, Callable[[], SurrogateModel]] = {
     "polynomial": PolynomialModel,
     "rbf": RBFModel,
@@ -263,8 +362,8 @@ _FACTORIES: dict[str, Callable[[], SurrogateModel]] = {
     "mlp": MLPModel,
 }
 
-# Models with eligibility gates on data shape. Each predicate returns a
-# skip reason string when the model should NOT be offered, else None.
+# Data-shape gates keyed by built-in name. Each predicate returns a skip
+# reason string when the model should NOT be offered, else None.
 def _gp_gate(n_features: int | None, n_samples: int | None) -> str | None:
     if n_features is not None and n_features > GP_MAX_DIM:
         return f"input dimension {n_features} > GP_MAX_DIM={GP_MAX_DIM}"
@@ -284,40 +383,72 @@ class SkippedModel:
     reason: str
 
 
+def as_surrogate_model(spec: Any) -> SurrogateModel:
+    """Resolve one model spec to a ``SurrogateModel``, dispatching by type.
+
+    * a ``SurrogateModel`` (ours, or a custom backend adapter) -> used as
+      is, so any backend drops straight in;
+    * a built-in name string -> the registry factory;
+    * a scikit-learn-protocol estimator (``BaseEstimator`` -- includes
+      xgboost / lightgbm / skorch) -> wrapped in ``SklearnModel``;
+    * anything else -> an error asking for an explicit adapter, rather
+      than guessing how to rebuild or refit an unknown object.
+
+    The type test (not duck typing) is deliberate: a non-scikit-learn
+    object that merely happens to have ``fit`` / ``predict`` (e.g. a raw
+    PyTorch module) is *not* auto-wrapped, because the scikit-learn
+    ``fresh`` path would not work for it; it must come as a
+    ``SurrogateModel`` adapter.
+    """
+    if isinstance(spec, SurrogateModel):
+        return spec
+    if isinstance(spec, str):
+        if spec not in _FACTORIES:
+            raise ValueError(
+                f"unknown model name {spec!r}; built-ins: {sorted(_FACTORIES)}"
+            )
+        return _FACTORIES[spec]()
+    if isinstance(spec, BaseEstimator):
+        return SklearnModel(spec)
+    raise TypeError(
+        f"cannot use {type(spec).__name__} as a surrogate model; pass a "
+        "built-in name, a scikit-learn-protocol estimator, or a "
+        "SurrogateModel adapter (e.g. for a PyTorch backend)"
+    )
+
+
 def default_portfolio() -> list[str]:
     return ["polynomial", "rbf", "tree_ensemble", "gaussian_process", "mlp"]
 
 
 def build_portfolio(
-    names: list[str] | None = None,
+    specs: list[Any] | None = None,
     *,
     n_features: int | None = None,
     n_samples: int | None = None,
 ) -> tuple[list[SurrogateModel], list[SkippedModel]]:
-    """Instantiate fresh models, applying data-shape gates.
+    """Resolve a mixed list of model specs to fresh models, applying gates.
 
-    Returns ``(models, skipped)``. A gated model (currently only the GP)
-    is omitted from ``models`` and listed in ``skipped`` with a reason
-    when ``n_features`` / ``n_samples`` fall outside its range, so the
-    report can say it was *skipped* rather than *failed*. When the gate
-    inputs are None (unknown shape), no gating is applied.
+    ``specs`` may mix built-in name strings, scikit-learn-protocol
+    estimators, and ``SurrogateModel`` adapters (see ``as_surrogate_model``).
+    Defaults to the built-in portfolio.
 
-    Explicitly requesting a model by name still applies its gate: a GP
-    asked for at too high a dimension is skipped, not forced.
+    Returns ``(models, skipped)``. A gated built-in (currently only the
+    GP, by name) is omitted and listed in ``skipped`` with a reason when
+    ``n_features`` / ``n_samples`` fall outside its range, so the report
+    can say it was *skipped* rather than *failed*. Gates key on built-in
+    names only; a user-supplied estimator is never silently dropped (if it
+    is a poor fit for the data shape, that surfaces as a candidate
+    failure, not a skip).
     """
-    names = names or default_portfolio()
-    unknown = [n for n in names if n not in _FACTORIES]
-    if unknown:
-        raise ValueError(
-            f"unknown model(s) {unknown}; available: {sorted(_FACTORIES)}"
-        )
+    specs = specs if specs is not None else default_portfolio()
     models: list[SurrogateModel] = []
     skipped: list[SkippedModel] = []
-    for n in names:
-        gate = _GATES.get(n)
+    for spec in specs:
+        gate = _GATES.get(spec) if isinstance(spec, str) else None
         reason = gate(n_features, n_samples) if gate else None
         if reason is not None:
-            skipped.append(SkippedModel(name=n, reason=reason))
+            skipped.append(SkippedModel(name=spec, reason=reason))
         else:
-            models.append(_FACTORIES[n]())
+            models.append(as_surrogate_model(spec))
     return models, skipped

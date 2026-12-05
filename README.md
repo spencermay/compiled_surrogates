@@ -16,12 +16,20 @@ MVP complete (items 1–6):
   and the surrogate's feature matrix.
 - Exact LRU memoization with snapshotting of mutable inputs/outputs.
 - Bounded observation storage with reservoir or FIFO retention.
-- `prepare`: fits a model portfolio (polynomial, RBF, tree ensemble,
-  Gaussian process, MLP) with held-out validation and an inspectable
-  report (`accepted`, `ranked`, `best`, `summary`). Each model wraps a
-  library estimator behind one `fit`/`predict` interface. The Gaussian
-  process is gated to low input dimension (≤ 8) and sample count
+- `prepare`: fits a model portfolio with held-out validation and an
+  inspectable report (`accepted`, `ranked`, `best`, `summary`). The
+  Gaussian process is gated to low input dimension (≤ 8) and sample count
   (≤ 2000) and reported as *skipped* with a reason when outside them.
+- **Bring your own model.** The core speaks a small NumPy protocol
+  (`fit` / `predict` / `fresh` / `name`), not the scikit-learn API, so
+  any backend works. `prepare(models=[...])` accepts a mix of built-in
+  names (`"polynomial"`, `"rbf"`, `"tree_ensemble"`, `"gaussian_process"`,
+  `"mlp"`), any scikit-learn-protocol estimator or `Pipeline` (also
+  xgboost / lightgbm / skorch, which subclass `BaseEstimator`), and any
+  `SurrogateModel` adapter. A scikit-learn estimator is auto-wrapped; a
+  non-scikit-learn backend (e.g. PyTorch) is supplied as a `SurrogateModel`
+  adapter rather than guessed at. Custom models get the whole lifecycle —
+  cost, eligibility, break-even, persistence — for free.
 - `activate(model_id)` / `deactivate()`: route eligible inputs to a
   prepared surrogate; ineligible inputs fall back to exact execution.
   Eligibility is an implicit union-of-balls region around the training
