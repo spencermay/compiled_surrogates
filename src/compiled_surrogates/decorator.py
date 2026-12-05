@@ -54,7 +54,7 @@ import itertools
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
@@ -70,6 +70,9 @@ from .observations import Observation, ObservationStore
 from .registry import DEFAULT_ROOT, Registry
 from .report import CandidateResult, PreparationReport
 from .snapshot import snapshot
+
+if TYPE_CHECKING:
+    from .diagnose import SuggestedConfig
 from .validation import compute_metrics
 
 __all__ = [
@@ -180,17 +183,20 @@ class SurrogateFunction:
 
         memoize = memoize or MemoizationPolicy()
         observe = observe or ObservationPolicy()
-        self._config = {
-            "memoize": {"max_entries": memoize.max_entries},
-            "observe": {
-                "max_samples": observe.max_samples,
-                "retention": observe.retention,
-            },
+        # Identity folds in only *semantic* configuration -- what an
+        # artifact means -- so that operational tuning (cache size,
+        # observation budget, retention) can change at runtime via
+        # apply_config() without orphaning persisted models. The model
+        # choice affects which surrogate is trained, so it is semantic;
+        # cache/observation sizes are not.
+        self._identity_config = {
             "context_params": sorted(self.context_params),
             "model": model,
         }
         self.identity = identity_digest(
-            version=version, context=self.context, config=self._config
+            version=version,
+            context=self.context,
+            config=self._identity_config,
         )
 
         self._cache = ExactCache(max_entries=memoize.max_entries)
@@ -821,6 +827,59 @@ class SurrogateFunction:
     def deactivate(self) -> None:
         """Clear the active surrogate; calls return to exact execution."""
         self._active = None
+
+    # -- runtime reconfiguration -----------------------------------------
+
+    def apply_config(self, config: "SuggestedConfig") -> dict[str, Any]:
+        """Apply measured operational settings to this live function.
+
+        Resizes the exact cache and observation budget and pins the model
+        choice, all without changing artifact identity (these are
+        operational knobs, so persisted models stay valid). Existing cache
+        entries and observations are preserved where the new capacity
+        allows. Returns a dict of what actually changed.
+
+        This is the apply-in-place counterpart to a copy-pasted decorator
+        string: it reconfigures the running wrapper from diagnosis
+        evidence with no source edit.
+        """
+        changed: dict[str, Any] = {}
+
+        if config.max_entries is not None and (
+            config.max_entries != self._cache.max_entries
+        ):
+            old = self._cache
+            new = ExactCache(max_entries=config.max_entries)
+            # Re-insert most-recently-used last so LRU order is preserved;
+            # the oldest spill out if the new cache is smaller.
+            for key in list(old._data.keys()):
+                new.put(key, old._data[key])
+            new.hits, new.misses = old.hits, old.misses
+            self._cache = new
+            changed["max_entries"] = config.max_entries
+
+        if config.max_samples is not None and (
+            config.max_samples != self._observations.max_samples
+        ):
+            self._observations.resize(config.max_samples)
+            changed["max_samples"] = config.max_samples
+
+        if config.model is not None and config.model != self.model_choice:
+            self.model_choice = config.model
+            changed["model"] = config.model
+
+        return changed
+
+    def diagnose(self, **kwargs: Any):
+        """Convenience wrapper for ``diagnose_surrogates(self, ...)``.
+
+        Benchmarks this function and returns a ``Diagnosis`` (verdict,
+        chosen model_id, and a ``SuggestedConfig`` you can feed to
+        ``apply_config``). See ``diagnose_surrogates`` for the arguments.
+        """
+        from .diagnose import diagnose_surrogates
+
+        return diagnose_surrogates(self, **kwargs)
 
     @property
     def active_model_id(self) -> str | None:

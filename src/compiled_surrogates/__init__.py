@@ -20,6 +20,12 @@ from .decorator import (
     SurrogateFunction,
     surrogate,
 )
+from .diagnose import (
+    Diagnosis,
+    SuggestedConfig,
+    Verdict,
+    diagnose_surrogates,
+)
 from .domain import Box
 from .learning_curve import LearningCurve, TargetForecast
 from .models import SklearnModel, SurrogateModel, as_surrogate_model
@@ -45,4 +51,8 @@ __all__ = [
     "SurrogateModel",
     "SklearnModel",
     "as_surrogate_model",
+    "diagnose_surrogates",
+    "Diagnosis",
+    "SuggestedConfig",
+    "Verdict",
 ]

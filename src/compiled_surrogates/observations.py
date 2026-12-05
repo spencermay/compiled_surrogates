@@ -81,6 +81,20 @@ class ObservationStore:
         """Snapshot of currently retained observations."""
         return list(self._items)
 
+    def resize(self, max_samples: int) -> None:
+        """Change the retained-sample capacity in place.
+
+        Growing keeps everything. Shrinking trims to the most recent
+        ``max_samples`` observations (a deterministic, information-cheap
+        choice; ``seen`` is unchanged so the reservoir probability stays
+        correct for future additions).
+        """
+        if max_samples < 1:
+            raise ValueError("max_samples must be >= 1")
+        self.max_samples = max_samples
+        if len(self._items) > max_samples:
+            self._items = self._items[-max_samples:]
+
     def __len__(self) -> int:
         return len(self._items)
 

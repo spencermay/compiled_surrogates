@@ -68,16 +68,32 @@ MVP complete (items 1–6):
   is a `(low, high)` pair, a vector bound is a list of per-component pairs
   (`Box(theta=[(-2,2),(0,1),(-5,5)], t=(0,10))`).
 
+- One-shot diagnosis (`diagnose_surrogates(fn, ...)` or `fn.diagnose(...)`):
+  orchestrates prepare → validation → break-even into a single **verdict**
+  — `use_surrogate` (meets the target *and* pays off), `use_memoization`
+  (no surrogate pays off but repeats make the cache worthwhile), or
+  `use_exact` (neither helps) — plus the chosen `model_id` and a measured
+  `SuggestedConfig` (cache size, observation budget, model to pin). The
+  config applies to the live function in place via `fn.apply_config(cfg)`
+  (a `source_snippet()` is offered as a secondary convenience for fresh
+  deployments). Recommendations come from measured behavior, not source
+  inspection, and the "recommend against a surrogate" verdicts are
+  first-class.
+
 Varying inputs are canonicalized to signature order, so a call's cache
 key and feature-row layout are independent of whether arguments are
-passed positionally or by keyword.
+passed positionally or by keyword. Artifact identity folds in only
+*semantic* configuration (version, context, context parameters, model
+choice), so operational tuning (cache size, observation budget) can be
+changed at runtime without orphaning persisted models.
 
-Not yet implemented (next iterations): a convolutional model (needs
-structured/grid inputs), larger-parameter-space inputs, output
-compression (PCA / wavelets with reconstruction loss), online GP updates
-(rank-1 / fantasization, via a GPyTorch/BoTorch backend), and the
-automation layer (background preparation, automatic activation,
-`diagnose_surrogates`).
+Not yet implemented (next iterations): the *live* automation triad
+(automatic preparation on accumulated observations, automatic activation
+gated by an acceptance policy, post-activation exact audits); a
+convolutional model (needs structured/grid inputs); larger-parameter-space
+inputs; output compression (PCA / wavelets with reconstruction loss); and
+online GP updates (rank-1 / fantasization, via a GPyTorch/BoTorch
+backend).
 
 ## Setup
 
