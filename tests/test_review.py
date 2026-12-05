@@ -54,6 +54,48 @@ def test_decline_with_N_changes_nothing():
     assert f._review_done is False  # declining does not end review
 
 
+def test_memoization_only_with_M_deactivates_and_ends_review():
+    @surrogate(version="v1", review=ReviewPolicy(every=50, min_samples=20))
+    def f(x, y):
+        return x * x + y * y
+
+    _quad(f)
+    rep = _report(f)
+    # a surrogate is active before the user chooses memoization-only
+    f.activate(rep.best().model_id)
+    assert f.active_model_id is not None
+
+    f._prompt_review(rep, _input=lambda p: "M", _print=lambda *a: None)
+    assert f.active_model_id is None  # surrogate deactivated
+    assert f._review_done is True  # final decision -> stop prompting
+
+
+def test_M_differs_from_N(monkeypatch):
+    # N keeps prompting; M stops. Drive two checkpoints and count prompts.
+    @surrogate(version="v1", review=ReviewPolicy(every=40, min_samples=20))
+    def g(x, y):
+        return x + y
+
+    prompts = {"n": 0}
+
+    def ans(p=""):
+        prompts["n"] += 1
+        return "N" if prompts["n"] == 1 else "M"
+
+    monkeypatch.setattr(
+        type(g), "_stdin_is_interactive", staticmethod(lambda: True)
+    )
+    monkeypatch.setattr("builtins.input", ans)
+    monkeypatch.setattr("builtins.print", lambda *a, **k: None)
+
+    rng = np.random.default_rng(0)
+    for a, b in rng.uniform(-2, 2, size=(120, 2)):
+        g(float(a), float(b))
+    # first checkpoint: N (keeps going); second: M (stops). Third never fires.
+    assert prompts["n"] == 2
+    assert g._review_done is True
+
+
 def test_L_computes_learning_curve_then_accepts():
     @surrogate(version="v1", review=ReviewPolicy(every=50, min_samples=20))
     def f(x, y):

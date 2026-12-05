@@ -72,7 +72,7 @@ report = expensive.diagnose(
                 "threshold": 0.05}, # accept a surrogate only below this
     models=None,                    # None = default portfolio; or a list
                                     #   of names / estimators / your models
-    learning_curve=False,           # also forecast "how much more data?"
+    learning_curve=True,           # also forecast "how much more data?"
 )
 ```
 
@@ -150,7 +150,10 @@ for theta in parameter_values:
 ```
 
 At the prompt you can pick a candidate by number, `Y` to accept the best,
-`N` to decline, or `L` to compute learning-curve forecasts and re-prompt.
-Once you accept a model, prompting stops. The checkpoint only appears on
+`N` for "not now" (keep going, ask again at the next checkpoint), `M` to
+use memoization only (no surrogate — deactivates any active one and stops
+prompting), or `L` to compute learning-curve forecasts and re-prompt.
+Accepting a model or choosing memoization-only ends the review; `N` does
+not. The checkpoint only appears on
 an interactive terminal — in a batch job or test (no TTY) it is skipped
 entirely, so the policy is safe to leave on.

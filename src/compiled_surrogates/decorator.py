@@ -674,12 +674,19 @@ class SurrogateFunction:
             lc_opt = "" if has_lc else " | L=learning-curve forecast"
             prompt = (
                 f"Accept model [1-{len(candidates)}] | Y=accept best | "
-                f"N=decline{lc_opt}: "
+                f"N=not now | M=use memoization only{lc_opt}: "
             )
             choice = str(_input(prompt)).strip().lower()
 
             if choice == "n":
-                _print("Declined. Continuing without changing the model.")
+                _print("Not now. Continuing unchanged; will ask again.")
+                return
+            if choice == "m":
+                # Final decision: no surrogate, just exact+memoization.
+                # Clear any active surrogate and stop prompting.
+                self.deactivate()
+                self._review_done = True
+                _print("Using memoization only (no surrogate).")
                 return
             if choice == "y":
                 best = report.best(metric="nrmse")
