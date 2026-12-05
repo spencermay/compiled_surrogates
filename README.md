@@ -16,9 +16,12 @@ MVP complete (items 1–6):
   and the surrogate's feature matrix.
 - Exact LRU memoization with snapshotting of mutable inputs/outputs.
 - Bounded observation storage with reservoir or FIFO retention.
-- `prepare`: observed-only fitting of a three-model portfolio
-  (polynomial, RBF, tree ensemble) with held-out validation and an
-  inspectable report (`accepted`, `ranked`, `best`, `summary`).
+- `prepare`: fits a model portfolio (polynomial, RBF, tree ensemble,
+  Gaussian process, MLP) with held-out validation and an inspectable
+  report (`accepted`, `ranked`, `best`, `summary`). Each model wraps a
+  library estimator behind one `fit`/`predict` interface. The Gaussian
+  process is gated to low input dimension (≤ 8) and sample count
+  (≤ 2000) and reported as *skipped* with a reason when outside them.
 - `activate(model_id)` / `deactivate()`: route eligible inputs to a
   prepared surrogate; ineligible inputs fall back to exact execution.
   Eligibility is an implicit union-of-balls region around the training
@@ -61,9 +64,12 @@ Varying inputs are canonicalized to signature order, so a call's cache
 key and feature-row layout are independent of whether arguments are
 passed positionally or by keyword.
 
-Not yet implemented (next iterations): the Gaussian-process / MLP /
-neural models, and the automation layer (background preparation,
-automatic activation, `diagnose_surrogates`).
+Not yet implemented (next iterations): a convolutional model (needs
+structured/grid inputs), larger-parameter-space inputs, output
+compression (PCA / wavelets with reconstruction loss), online GP updates
+(rank-1 / fantasization, via a GPyTorch/BoTorch backend), and the
+automation layer (background preparation, automatic activation,
+`diagnose_surrogates`).
 
 ## Setup
 

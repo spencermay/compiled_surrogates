@@ -182,6 +182,8 @@ class PreparationReport:
                     lines.append(c.break_even.summary())
             else:
                 lines.append(f"  {c.model_name:<14} FAILED: {c.error}")
+        for s in self.meta.get("skipped_models", []):
+            lines.append(f"  {s['name']:<14} SKIPPED: {s['reason']}")
         if any(c.learning_curve is not None for c in self.candidates):
             lines.append("")
             lines.append(self.forecast_summary())

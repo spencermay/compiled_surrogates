@@ -469,8 +469,11 @@ class SurrogateFunction:
         )
 
         run = next(self._prepare_counter)
+        portfolio, skipped = build_portfolio(
+            models, n_features=int(Xtr.shape[1]), n_samples=int(len(Xtr))
+        )
         candidates: list[CandidateResult] = []
-        for mdl in build_portfolio(models):
+        for mdl in portfolio:
             model_id = f"{self.identity}:{mdl.name}:r{run}"
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
@@ -486,7 +489,7 @@ class SurrogateFunction:
                 )
                 if learning_curve:
                     cand.learning_curve = fit_learning_curve(
-                        lambda name=mdl.name: build_portfolio([name])[0],
+                        lambda name=mdl.name: build_portfolio([name])[0][0],
                         Xtr,
                         Ytr,
                         Xval,
@@ -520,6 +523,9 @@ class SurrogateFunction:
                 "mean_exact_cost_s": self.stats.mean_exact_cost_s(),
                 "n_sampled": n_sampled,
                 "sample_cost_s": sample_cost_s,
+                "skipped_models": [
+                    {"name": s.name, "reason": s.reason} for s in skipped
+                ],
             },
         )
 
