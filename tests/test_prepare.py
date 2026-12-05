@@ -35,7 +35,13 @@ def test_prepare_fits_portfolio_and_reports_metrics():
     assert not report.insufficient
     assert report.n_train + report.n_validation == report.n_observations
     names = {c.model_name for c in report.candidates}
-    assert names == {"polynomial", "rbf", "tree_ensemble"}
+    assert names == {
+        "polynomial",
+        "rbf",
+        "tree_ensemble",
+        "gaussian_process",
+        "mlp",
+    }
     assert all(c.ok for c in report.candidates)
 
 

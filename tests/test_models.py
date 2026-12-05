@@ -2,6 +2,8 @@ import numpy as np
 import pytest
 
 from compiled_surrogates.models import (
+    GaussianProcessModel,
+    MLPModel,
     PolynomialModel,
     RBFModel,
     TreeEnsembleModel,
@@ -9,7 +11,13 @@ from compiled_surrogates.models import (
     default_portfolio,
 )
 
-ALL_MODELS = [PolynomialModel, RBFModel, TreeEnsembleModel]
+ALL_MODELS = [
+    PolynomialModel,
+    RBFModel,
+    TreeEnsembleModel,
+    GaussianProcessModel,
+    MLPModel,
+]
 
 
 def _quadratic_data(n=120, d=2, seed=0):
@@ -52,10 +60,50 @@ def test_predict_before_fit_raises():
 
 
 def test_build_portfolio_default():
-    models = build_portfolio()
+    models, skipped = build_portfolio(n_features=2, n_samples=100)
     assert [m.name for m in models] == default_portfolio()
+    assert skipped == []
 
 
 def test_build_portfolio_unknown_raises():
     with pytest.raises(ValueError):
         build_portfolio(["polynomial", "does_not_exist"])
+
+
+def test_gp_gated_out_at_high_dimension():
+    from compiled_surrogates.models import GP_MAX_DIM
+
+    models, skipped = build_portfolio(n_features=GP_MAX_DIM + 1, n_samples=50)
+    assert "gaussian_process" not in [m.name for m in models]
+    assert any(s.name == "gaussian_process" for s in skipped)
+
+
+def test_gp_gated_out_at_large_sample_count():
+    from compiled_surrogates.models import GP_MAX_SAMPLES
+
+    models, skipped = build_portfolio(
+        n_features=2, n_samples=GP_MAX_SAMPLES + 1
+    )
+    assert "gaussian_process" not in [m.name for m in models]
+    assert any(s.name == "gaussian_process" for s in skipped)
+
+
+def test_gp_offered_within_gates():
+    models, skipped = build_portfolio(n_features=3, n_samples=100)
+    assert "gaussian_process" in [m.name for m in models]
+    assert skipped == []
+
+
+def test_explicit_gp_request_still_gated():
+    # asking for the GP by name at too high a dimension skips, not forces
+    models, skipped = build_portfolio(
+        ["gaussian_process"], n_features=50, n_samples=50
+    )
+    assert models == []
+    assert [s.name for s in skipped] == ["gaussian_process"]
+
+
+def test_gates_not_applied_when_shape_unknown():
+    models, skipped = build_portfolio(["gaussian_process"])
+    assert [m.name for m in models] == ["gaussian_process"]
+    assert skipped == []
