@@ -24,6 +24,7 @@ from .decorator import (
     AutoPolicy,
     MemoizationPolicy,
     ObservationPolicy,
+    ReviewPolicy,
     SurrogateFunction,
     surrogate,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "MemoizationPolicy",
     "ObservationPolicy",
     "AutoPolicy",
+    "ReviewPolicy",
     "Observation",
     "PreparationReport",
     "CandidateResult",

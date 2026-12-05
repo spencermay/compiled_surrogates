@@ -127,3 +127,30 @@ def expensive(theta):
 With automation on, you never call `diagnose`/`activate` yourself — the
 function prepares, switches, and audits itself as data accumulates, all
 budgeted and fail-safe.
+
+### Human-in-the-loop review
+
+If you'd rather decide yourself at intervals, use a `ReviewPolicy`: every
+`every` calls the function pauses, prints the report, and prompts you to
+accept a model, decline, or compute a learning-curve forecast.
+
+```python
+from compiled_surrogates import surrogate, ReviewPolicy
+
+@surrogate(version="v1", review=ReviewPolicy(
+    every=100,          # checkpoint every 100 calls (all calls counted)
+    min_samples=20,     # don't prompt until enough data has accumulated
+    learning_curve=False,  # include forecasts in the first report?
+))
+def expensive(theta):
+    ...
+
+for theta in parameter_values:
+    expensive(theta)    # pauses at call 100, 200, ... to ask you
+```
+
+At the prompt you can pick a candidate by number, `Y` to accept the best,
+`N` to decline, or `L` to compute learning-curve forecasts and re-prompt.
+Once you accept a model, prompting stops. The checkpoint only appears on
+an interactive terminal — in a batch job or test (no TTY) it is skipped
+entirely, so the policy is safe to leave on.

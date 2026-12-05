@@ -87,6 +87,7 @@ __all__ = [
     "MemoizationPolicy",
     "ObservationPolicy",
     "AutoPolicy",
+    "ReviewPolicy",
 ]
 
 
@@ -136,6 +137,33 @@ class AutoPolicy:
     audit_every: int | None = None
     prepare_budget_s: float | None = None
     min_samples: int = 8
+
+
+@dataclass
+class ReviewPolicy:
+    """Opt-in human-in-the-loop review checkpoint.
+
+    Every ``every`` calls (all calls, not just exact evaluations), the
+    wrapped function pauses, runs ``prepare``, prints the report, and
+    prompts the user to accept a model, decline, or ask for a
+    learning-curve forecast. It is the manual counterpart to
+    ``AutoPolicy``: a human gives the verdict instead of an acceptance
+    policy.
+
+    The prompt only appears on an interactive terminal; in a
+    non-interactive context (batch job, test, no TTY) the checkpoint is
+    skipped entirely and calls pass through untouched, so the mode is safe
+    to leave on in a pipeline. Once the user accepts a model, prompting
+    stops (the decision is made).
+    """
+
+    every: int = 100
+    min_samples: int = 8
+    prepare_budget_s: float | None = None
+    models: list[Any] | None = None
+    learning_curve: bool = False
+    """Include learning-curve forecasts in the first report (the prompt
+    can also compute them on demand)."""
 
 
 @dataclass
@@ -214,6 +242,7 @@ class SurrogateFunction:
         model: str = "auto",
         activation: str = "manual",
         automation: "AutoPolicy | None" = None,
+        review: "ReviewPolicy | None" = None,
         cache_dir: str | Path = DEFAULT_ROOT,
     ) -> None:
         if not deterministic:
@@ -287,6 +316,12 @@ class SurrogateFunction:
         # and prepare(), which must not recursively trigger automation.
         self._in_automation = False
 
+        # Human-in-the-loop review checkpoint (off unless a ReviewPolicy
+        # is set). Counts all calls; stops once a model is accepted.
+        self.review = review
+        self._calls_since_review = 0
+        self._review_done = False
+
     def _validate_context_params(self) -> None:
         params = set(self._signature.parameters)
         unknown = [p for p in self.context_params if p not in params]
@@ -329,7 +364,15 @@ class SurrogateFunction:
     # -- call routing -----------------------------------------------------
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        result = self._route(*args, **kwargs)
+        # Human-in-the-loop review checkpoint, counting every call. Runs
+        # after the call resolves, so the returned value is unaffected.
+        self._maybe_review()
+        return result
+
+    def _route(self, *args: Any, **kwargs: Any) -> Any:
         self.stats.calls += 1
+        self._calls_since_review += 1
         varying_args, varying_kwargs = self._split_args(args, kwargs)
         key = call_key(varying_args, varying_kwargs)
 
@@ -514,6 +557,115 @@ class SurrogateFunction:
             "automation_failures": self.stats.automation_failures,
             "obs_since_prep": self._obs_since_prep,
         }
+
+    # -- human-in-the-loop review ----------------------------------------
+
+    def _maybe_review(self) -> None:
+        """Checkpoint: every ``every`` calls, prepare and prompt the user.
+
+        Fires only on an interactive terminal; in any non-interactive
+        context (no TTY -- batch, test, pipeline) it does nothing, so the
+        mode is safe to leave on. Stops once a model has been accepted.
+        """
+        pol = self.review
+        if (
+            pol is None
+            or self._review_done
+            or self._in_automation
+            or self._calls_since_review < pol.every
+        ):
+            return
+        self._calls_since_review = 0
+        if not self._stdin_is_interactive():
+            return  # no TTY: never block on input()
+        if len(self._observations) < pol.min_samples:
+            return
+
+        self._in_automation = True  # reuse the reentrancy guard
+        try:
+            report = self.prepare(
+                models=pol.models,
+                learning_curve=pol.learning_curve,
+                wall_time_budget_s=pol.prepare_budget_s,
+                persist=True,
+            )
+            if report.insufficient:
+                return
+            self._prompt_review(report)
+        except Exception:
+            # A review failure must never break the user's call.
+            self.stats.automation_failures += 1
+        finally:
+            self._in_automation = False
+
+    @staticmethod
+    def _stdin_is_interactive() -> bool:
+        import sys
+
+        try:
+            return bool(sys.stdin and sys.stdin.isatty())
+        except Exception:
+            return False
+
+    def _prompt_review(
+        self, report: "PreparationReport", *, _input=None, _print=None
+    ) -> None:
+        """Print the report and prompt for a decision.
+
+        Options: a candidate number to accept and activate it, ``Y`` to
+        accept the best, ``N`` to decline (continue using exactly / the
+        current surrogate), or ``L`` to compute learning-curve forecasts
+        and re-prompt. ``_input``/``_print`` are injectable for testing;
+        resolved at call time so ``builtins.input`` can be mocked.
+        """
+        _input = _input or input
+        _print = _print or print
+        candidates = report.ranked(metric="nrmse")
+        while True:
+            _print("\n" + "=" * 60)
+            _print(report.summary())
+            _print("=" * 60)
+            _print("Candidates (best first):")
+            for i, c in enumerate(candidates, 1):
+                _print(f"  [{i}] {c.model_name}  nrmse={c.metrics.nrmse:.4g}")
+            has_lc = any(c.learning_curve is not None for c in candidates)
+            lc_opt = "" if has_lc else " | L=learning-curve forecast"
+            prompt = (
+                f"Accept model [1-{len(candidates)}] | Y=accept best | "
+                f"N=decline{lc_opt}: "
+            )
+            choice = str(_input(prompt)).strip().lower()
+
+            if choice == "n":
+                _print("Declined. Continuing without changing the model.")
+                return
+            if choice == "y":
+                best = report.best(metric="nrmse")
+                self.activate(best.model_id)
+                self._review_done = True
+                _print(f"Accepted and activated: {best.model_name}")
+                return
+            if choice == "l" and not has_lc:
+                _print("Computing learning-curve forecasts...")
+                pol = self.review
+                report = self.prepare(
+                    models=pol.models if pol else None,
+                    learning_curve=True,
+                    wall_time_budget_s=pol.prepare_budget_s if pol else None,
+                    persist=True,
+                )
+                candidates = report.ranked(metric="nrmse")
+                has_lc = True
+                continue
+            if choice.isdigit():
+                idx = int(choice)
+                if 1 <= idx <= len(candidates):
+                    chosen = candidates[idx - 1]
+                    self.activate(chosen.model_id)
+                    self._review_done = True
+                    _print(f"Accepted and activated: {chosen.model_name}")
+                    return
+            _print("Unrecognized choice; please try again.")
 
     def _maybe_snapshot(
         self, args: tuple[Any, ...], kwargs: dict[str, Any], result: Any
@@ -1287,6 +1439,7 @@ def surrogate(
     model: str = "auto",
     activation: str = "manual",
     automation: AutoPolicy | None = None,
+    review: ReviewPolicy | None = None,
     cache_dir: str | Path = DEFAULT_ROOT,
 ) -> Callable[[Callable[..., Any]], SurrogateFunction]:
     """Wrap a deterministic numerical function.
@@ -1312,6 +1465,7 @@ def surrogate(
             model=model,
             activation=activation,
             automation=automation,
+            review=review,
             cache_dir=cache_dir,
         )
 
