@@ -65,6 +65,29 @@ def test_too_far_extrapolation_is_unsupported():
     assert "extrapolation too far" in fc.note
 
 
+def test_forecast_table_carries_time_tradeoffs():
+    import time as _time
+
+    @surrogate(version="v1")
+    def f(x, y):
+        _time.sleep(0.002)  # expensive enough that break-even is meaningful
+        return np.sin(1.5 * x) * np.cos(1.2 * y)
+
+    rng = np.random.default_rng(0)
+    for a, b in rng.uniform(-3, 3, size=(160, 2)):
+        f(float(a), float(b))
+    report = f.prepare(seed=0, learning_curve=True)
+    rows = report.forecast_table()
+    # every row sourced from a real candidate carries pay-off + prep fields
+    for r in rows:
+        if r.evidence in ("measured", "forecast"):
+            assert r.pays_off is not None
+            assert r.additional_prep_time_hi_s is not None
+    # the rendered summary shows the new columns
+    s = report.forecast_summary()
+    assert "amortize" in s and "add.prep" in s
+
+
 def test_unfitted_curve_targets_are_unsupported():
     c = LearningCurve(
         model_name="m",

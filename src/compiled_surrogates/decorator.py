@@ -95,6 +95,21 @@ _NO_AUDIT = object()
 """Sentinel: this surrogate-served call was not audited."""
 
 
+def _payoff_phrase(cand) -> str:
+    """Short pay-off summary for a candidate, for the review table."""
+    be = cand.break_even
+    if be is None:
+        return "n/a (exact cost not measured)"
+    if not be.pays_off_best_case:
+        return "never pays off"
+    best = be.breakeven_calls_best
+    if be.ood_supported and be.breakeven_calls_real is not None:
+        return f"after ~{best:.0f}-{be.breakeven_calls_real:.0f} calls"
+    if be.ood_supported and be.breakeven_calls_real is None:
+        return f"only if in-region (~{best:.0f} calls best case)"
+    return f"after ~{best:.0f} calls (best case)"
+
+
 @dataclass
 class MemoizationPolicy:
     max_entries: int = 256
@@ -626,8 +641,14 @@ class SurrogateFunction:
             _print(report.summary())
             _print("=" * 60)
             _print("Candidates (best first):")
+            _print(
+                f"  {'#':<4}{'model':<20}{'nrmse':<12}{'fit':<10}"
+                f"{'predict':<11}{'pays off?'}"
+            )
             for i, c in enumerate(candidates, 1):
-                _print(f"  [{i}] {c.model_name}  nrmse={c.metrics.nrmse:.4g}")
+                _print(f"  {'[' + str(i) + ']':<4}{c.model_name:<20}"
+                       f"{c.metrics.nrmse:<12.4g}{c.fit_time_s:<10.3g}"
+                       f"{c.predict_time_s:<11.3g}{_payoff_phrase(c)}")
             has_lc = any(c.learning_curve is not None for c in candidates)
             lc_opt = "" if has_lc else " | L=learning-curve forecast"
             prompt = (

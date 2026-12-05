@@ -256,24 +256,25 @@ class PreparationReport:
         rank = {"measured": 0, "forecast": 1, "unsupported": 2}
         for t in targets:
             best_row: TargetForecast | None = None
+            best_cand: CandidateResult | None = None
             for c in self.candidates:
                 if not c.ok or c.learning_curve is None or c.metrics is None:
                     continue
                 current = getattr(c.metrics, metric)
                 for fc in forecast_targets(c.learning_curve, current, [t]):
-                    if best_row is None:
-                        best_row = fc
-                        continue
-                    better_evidence = rank[fc.evidence] < rank[best_row.evidence]
-                    same_evidence = fc.evidence == best_row.evidence
-                    fewer = (
-                        fc.evidence == "forecast"
-                        and same_evidence
-                        and (fc.additional_samples_lo or 0)
-                        < (best_row.additional_samples_lo or 0)
-                    )
-                    if better_evidence or fewer:
-                        best_row = fc
+                    take = best_row is None
+                    if not take:
+                        better = rank[fc.evidence] < rank[best_row.evidence]
+                        same = fc.evidence == best_row.evidence
+                        fewer = (
+                            fc.evidence == "forecast"
+                            and same
+                            and (fc.additional_samples_lo or 0)
+                            < (best_row.additional_samples_lo or 0)
+                        )
+                        take = better or fewer
+                    if take:
+                        best_row, best_cand = fc, c
             if best_row is None:
                 best_row = TargetForecast(
                     target=t,
@@ -282,8 +283,36 @@ class PreparationReport:
                     evidence="unsupported",
                     note="no learning curve (run prepare(learning_curve=True))",
                 )
+            else:
+                self._attach_time_tradeoffs(best_row, best_cand)
             rows.append(best_row)
         return rows
+
+    @staticmethod
+    def _attach_time_tradeoffs(row: "TargetForecast", cand) -> None:
+        """Fill a forecast row's time columns from the chosen candidate.
+
+        Additional preparation time is forecast by scaling the candidate's
+        measured fit time by the proportional increase in training size
+        (fit cost grows roughly with sample count). Calls-to-amortize is
+        the candidate's measured best-case break-even. Both are forecasts;
+        a 'measured' row needs no extra samples, so its extra prep is 0.
+        """
+        be = cand.break_even
+        row.pays_off = None if be is None else be.pays_off_best_case
+        row.calls_to_amortize = (
+            be.breakeven_calls_best if be is not None else None
+        )
+        if row.evidence == "measured":
+            row.additional_prep_time_lo_s = 0.0
+            row.additional_prep_time_hi_s = 0.0
+            return
+        if row.evidence == "forecast" and cand.n_train:
+            per_sample = cand.fit_time_s / max(1, cand.n_train)
+            lo = (row.additional_samples_lo or 0) * per_sample
+            hi = (row.additional_samples_hi or 0) * per_sample
+            row.additional_prep_time_lo_s = lo
+            row.additional_prep_time_hi_s = hi
 
     def forecast_summary(
         self,
@@ -294,8 +323,8 @@ class PreparationReport:
         lines = [
             f"Estimated additional cost to meet an error target "
             f"(validated on {self.validation_distribution} distribution):",
-            f"  {'target':<16}{'candidate':<16}"
-            f"{'add. samples':<16}{'evidence'}",
+            f"  {'target':<14}{'candidate':<20}{'add.samples':<14}"
+            f"{'add.prep':<12}{'amortize':<16}{'evidence'}",
         ]
         for r in rows:
             tgt = f"{metric}<={r.target:g}"
@@ -305,7 +334,28 @@ class PreparationReport:
                 add = f"{r.additional_samples_lo}-{r.additional_samples_hi}"
             else:
                 add = "unknown"
+
+            if r.additional_prep_time_hi_s is None:
+                prep = "-"
+            elif r.additional_prep_time_hi_s == 0.0:
+                prep = "0s"
+            else:
+                prep = (
+                    f"{r.additional_prep_time_lo_s:.2g}"
+                    f"-{r.additional_prep_time_hi_s:.2g}s"
+                )
+
+            if r.pays_off is None:
+                amort = "-"
+            elif not r.pays_off:
+                amort = "never pays off"
+            elif r.calls_to_amortize is not None:
+                amort = f"~{r.calls_to_amortize:.0f} calls"
+            else:
+                amort = "-"
+
             lines.append(
-                f"  {tgt:<16}{r.candidate:<16}{add:<16}{r.evidence}"
+                f"  {tgt:<14}{r.candidate:<20}{add:<14}{prep:<12}"
+                f"{amort:<16}{r.evidence}"
             )
         return "\n".join(lines)

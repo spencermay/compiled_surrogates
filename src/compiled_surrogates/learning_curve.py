@@ -181,6 +181,16 @@ class TargetForecast:
     additional_samples_lo: int | None = None
     additional_samples_hi: int | None = None
     note: str = ""
+    # Time trade-offs, attached by the report from the chosen candidate.
+    additional_prep_time_lo_s: float | None = None
+    additional_prep_time_hi_s: float | None = None
+    """Forecast extra preparation time to gather+fit the additional
+    samples (scaled from the candidate's measured fit time)."""
+    calls_to_amortize: float | None = None
+    """Future calls for the candidate to pay off vs. exact+memoization
+    (best-case break-even), or None when it never pays off."""
+    pays_off: bool | None = None
+    """Whether the candidate pays off at all (None if cost not measured)."""
 
 
 def _power_law(n, e_inf, a, b):
