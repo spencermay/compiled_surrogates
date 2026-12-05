@@ -41,6 +41,7 @@ from __future__ import annotations
 import copy
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -63,6 +64,7 @@ __all__ = [
     "TreeEnsembleModel",
     "GaussianProcessModel",
     "MLPModel",
+    "ConvNetModel",
     "as_surrogate_model",
     "default_portfolio",
     "build_portfolio",
@@ -87,10 +89,22 @@ class SurrogateModel:
     """
 
     name: str = "base"
+    needs_input_shapes: bool = False
+    """True for structure-aware models that require the native input
+    geometry (set by ``set_input_shapes``) rather than a flat row."""
 
     def __init__(self) -> None:
         self._fitted = False
         self._n_targets: int | None = None
+
+    def set_input_shapes(
+        self, shapes: tuple[tuple[int, ...], ...]
+    ) -> None:
+        """Receive the native shapes of the varying inputs (feature-row
+        order). Flat models ignore this; structure-aware models use it to
+        reshape the flat feature row back to its geometry. Default no-op.
+        """
+        return None
 
     def fit(self, X: np.ndarray, Y: np.ndarray) -> "SurrogateModel":
         X = np.asarray(X, dtype=float)
@@ -125,6 +139,18 @@ class SurrogateModel:
     def _remember(self, **kwargs: Any) -> None:
         """Record constructor kwargs so ``fresh`` can rebuild the model."""
         self._init_kwargs = kwargs
+
+    # Persistence hooks. A model that is not cleanly joblib-picklable
+    # (e.g. a torch module, whose state lives in tensors) overrides these:
+    # ``save_to`` writes its own artifacts into ``directory`` and returns
+    # True; ``load_from`` reconstructs from them. Returning False from
+    # ``save_to`` tells the registry to fall back to joblib-pickling the
+    # whole object. Default: use the joblib fallback.
+    def save_to(self, directory: "Path") -> bool:  # noqa: F821
+        return False
+
+    def load_from(self, directory: "Path") -> None:  # noqa: F821
+        raise NotImplementedError
 
     # subclass hooks
     def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:  # pragma: no cover
@@ -352,6 +378,188 @@ class MLPModel(SurrogateModel):
         return np.asarray(pred, dtype=float).reshape(X.shape[0], -1)
 
 
+def _require_torch():
+    """Import torch lazily with an actionable error if it is missing."""
+    try:
+        import torch  # noqa: F401
+
+        return torch
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise ImportError(
+            "ConvNetModel needs PyTorch, an optional dependency. Install "
+            "it with:  pip install 'compiled_surrogates[torch]'"
+        ) from exc
+
+
+class ConvNetModel(SurrogateModel):
+    """A small convolutional network over structured (grid/sequence) inputs.
+
+    Structure-aware: it reshapes the flat feature row back to the native
+    geometry of the varying input (a 1-D sequence -> Conv1d, a 2-D grid ->
+    Conv2d) before convolving, so it exploits spatial/temporal structure a
+    flat model cannot. PyTorch is an optional dependency, imported lazily;
+    requesting this model without torch installed raises an actionable
+    error.
+
+    Observed-data only: a CNN input space is high-dimensional and
+    structured, so active sampling (which synthesizes flat points) is not
+    supported -- prepare it from observations gathered by real calls.
+
+    Geometry comes from the single varying input's native shape, pinned by
+    the decorator on the first call and passed via ``set_input_shapes``.
+    An explicit ``input_shape`` overrides it (e.g. for a pre-flattened
+    input), with ``channels`` leading the conv dimensions.
+    """
+
+    name = "cnn"
+    needs_input_shapes = True
+
+    def __init__(
+        self,
+        input_shape: tuple[int, ...] | None = None,
+        channels: int = 1,
+        conv_channels: tuple[int, ...] = (16, 32),
+        epochs: int = 200,
+        lr: float = 1e-3,
+        batch_size: int = 32,
+        random_state: int = 0,
+    ) -> None:
+        super().__init__()
+        self._remember(
+            input_shape=input_shape,
+            channels=channels,
+            conv_channels=conv_channels,
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            random_state=random_state,
+        )
+        self.input_shape = input_shape
+        self.channels = channels
+        self.conv_channels = conv_channels
+        self.epochs = epochs
+        self.lr = lr
+        self.batch_size = batch_size
+        self.random_state = random_state
+        self._net = None
+
+    def set_input_shapes(self, shapes: tuple[tuple[int, ...], ...]) -> None:
+        if self.input_shape is not None:
+            return  # explicit override wins
+        if len(shapes) != 1:
+            raise ValueError(
+                "ConvNetModel supports exactly one structured varying "
+                f"input; got {len(shapes)} varying inputs. Pass a single "
+                "grid/sequence array, or set input_shape explicitly."
+            )
+        shape = shapes[0]
+        if len(shape) not in (1, 2):
+            raise ValueError(
+                f"ConvNetModel handles 1-D (sequence) or 2-D (grid) inputs; "
+                f"got native shape {shape}."
+            )
+        self.input_shape = shape
+
+    def _build_net(self, torch, nn, n_targets: int):
+        spatial = self.input_shape
+        ndim = len(spatial)
+        Conv = nn.Conv1d if ndim == 1 else nn.Conv2d
+
+        layers: list[Any] = []
+        in_ch = self.channels
+        for out_ch in self.conv_channels:
+            layers += [Conv(in_ch, out_ch, kernel_size=3, padding=1), nn.ReLU()]
+            in_ch = out_ch
+        # Keep spatial resolution (padding="same"), then flatten the full
+        # feature map into the head. Global pooling would average away
+        # spatial position, which is fatal for responses that depend on
+        # *where* structure sits (e.g. a spatial weighted sum).
+        spatial_size = int(np.prod(spatial))
+        layers.append(nn.Flatten())
+        layers.append(nn.Linear(in_ch * spatial_size, n_targets))
+        return nn.Sequential(*layers)
+
+    def _to_grid(self, torch, X: np.ndarray):
+        # (n, d) -> (n, channels, *spatial)
+        n = X.shape[0]
+        t = torch.as_tensor(X, dtype=torch.float32)
+        return t.reshape(n, self.channels, *self.input_shape)
+
+    def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:
+        torch = _require_torch()
+        import torch.nn as nn
+
+        if self.input_shape is None:
+            raise ValueError(
+                "ConvNetModel has no input geometry; it must be prepared "
+                "from observations carrying native-shaped inputs, or given "
+                "an explicit input_shape."
+            )
+        torch.manual_seed(self.random_state)
+        self._net = self._build_net(torch, nn, Y.shape[1])
+        Xg = self._to_grid(torch, X)
+        Yt = torch.as_tensor(Y, dtype=torch.float32)
+
+        opt = torch.optim.Adam(self._net.parameters(), lr=self.lr)
+        loss_fn = nn.MSELoss()
+        n = Xg.shape[0]
+        self._net.train()
+        for _ in range(self.epochs):
+            perm = torch.randperm(n)
+            for i in range(0, n, self.batch_size):
+                idx = perm[i : i + self.batch_size]
+                opt.zero_grad()
+                pred = self._net(Xg[idx])
+                loss = loss_fn(pred, Yt[idx])
+                loss.backward()
+                opt.step()
+
+    def _predict(self, X: np.ndarray) -> np.ndarray:
+        torch = _require_torch()
+        self._net.eval()
+        with torch.no_grad():
+            pred = self._net(self._to_grid(torch, X))
+        return np.asarray(pred.cpu().numpy(), dtype=float).reshape(
+            X.shape[0], -1
+        )
+
+    # -- torch-aware persistence --
+    def save_to(self, directory: Path) -> bool:
+        torch = _require_torch()
+        import json
+
+        torch.save(self._net.state_dict(), directory / "cnn_state.pt")
+        (directory / "cnn_arch.json").write_text(
+            json.dumps(
+                {
+                    "input_shape": list(self.input_shape),
+                    "channels": self.channels,
+                    "conv_channels": list(self.conv_channels),
+                    "n_targets": self._n_targets,
+                    "y_1d": self._y_1d,
+                }
+            )
+        )
+        return True
+
+    def load_from(self, directory: Path) -> None:
+        torch = _require_torch()
+        import json
+        import torch.nn as nn
+
+        arch = json.loads((directory / "cnn_arch.json").read_text())
+        self.input_shape = tuple(arch["input_shape"])
+        self.channels = arch["channels"]
+        self.conv_channels = tuple(arch["conv_channels"])
+        self._n_targets = arch["n_targets"]
+        self._y_1d = arch["y_1d"]
+        self._net = self._build_net(torch, nn, arch["n_targets"])
+        self._net.load_state_dict(
+            torch.load(directory / "cnn_state.pt", weights_only=True)
+        )
+        self._fitted = True
+
+
 # A factory per built-in name. Fresh instances keep fitted state out of
 # the portfolio registry.
 _FACTORIES: dict[str, Callable[[], SurrogateModel]] = {
@@ -360,6 +568,10 @@ _FACTORIES: dict[str, Callable[[], SurrogateModel]] = {
     "tree_ensemble": TreeEnsembleModel,
     "gaussian_process": GaussianProcessModel,
     "mlp": MLPModel,
+    # "cnn" is intentionally not in the default portfolio: it needs a
+    # structured input and the optional torch dependency, so it is opt-in
+    # via models=["cnn"] or models=[ConvNetModel(...)].
+    "cnn": ConvNetModel,
 }
 
 # Data-shape gates keyed by built-in name. Each predicate returns a skip

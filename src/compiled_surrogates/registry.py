@@ -71,14 +71,19 @@ class Registry:
         d = self._dir(identity, cand.model_id)
         d.mkdir(parents=True, exist_ok=True)
 
-        joblib.dump(
-            {"model": cand.model, "train_X": np.asarray(cand.train_X)},
-            d / "bundle.joblib",
-        )
+        # Training features are always joblib-saved (numpy, cheap). The
+        # model itself uses its own save_to hook when it has one (e.g. a
+        # torch module writing a state_dict), else joblib pickles it.
+        joblib.dump(np.asarray(cand.train_X), d / "train_X.joblib")
+        custom_persist = bool(cand.model.save_to(d))
+        if not custom_persist:
+            joblib.dump(cand.model, d / "model.joblib")
+
         meta = {
             "model_id": cand.model_id,
             "model_name": cand.model_name,
             "identity": identity,
+            "custom_persist": custom_persist,
             "output_shape": list(cand.output_shape),
             "output_scalar": bool(cand.output_scalar),
             "n_train": cand.n_train,
@@ -103,7 +108,7 @@ class Registry:
 
     def has(self, identity: str, model_id: str) -> bool:
         d = self._dir(identity, model_id)
-        return (d / "meta.json").exists() and (d / "bundle.joblib").exists()
+        return (d / "meta.json").exists()
 
     def list_ids(self, identity: str) -> list[str]:
         """Model ids persisted for one function identity."""
@@ -128,7 +133,16 @@ class Registry:
                 f"no persisted model {model_id!r} under identity {identity!r}"
             )
         meta = json.loads((d / "meta.json").read_text())
-        bundle = joblib.load(d / "bundle.joblib")
+        train_X = joblib.load(d / "train_X.joblib")
+        if meta.get("custom_persist"):
+            # Rebuild a fresh instance of the right model type and let it
+            # reconstruct itself from its own artifacts.
+            from .models import build_portfolio
+
+            model = build_portfolio([meta["model_name"]])[0][0]
+            model.load_from(d)
+        else:
+            model = joblib.load(d / "model.joblib")
         return CandidateResult(
             model_id=meta["model_id"],
             model_name=meta["model_name"],
@@ -137,8 +151,8 @@ class Registry:
             predict_time_s=meta["predict_time_s"],
             n_train=meta["n_train"],
             n_validation=meta["n_validation"],
-            model=bundle["model"],
-            train_X=bundle["train_X"],
+            model=model,
+            train_X=train_X,
             output_shape=tuple(meta["output_shape"]),
             output_scalar=meta["output_scalar"],
             break_even=_break_even_from_json(meta.get("break_even")),

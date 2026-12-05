@@ -24,7 +24,26 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["flatten", "feature_row", "stack_rows"]
+__all__ = ["flatten", "feature_row", "stack_rows", "input_shapes"]
+
+
+def input_shapes(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[int, ...], ...]:
+    """Native shapes of a call's varying inputs, in feature-row order.
+
+    Flattening discards the geometry of a structured input (a 20x20 grid
+    becomes 400 flat features). Structure-aware models (e.g. a CNN) need
+    that geometry back, so we record each varying input's native array
+    shape alongside the flat row. Positional inputs first, then keyword
+    inputs sorted by name -- the same order ``feature_row`` uses.
+    """
+    shapes: list[tuple[int, ...]] = []
+    for a in args:
+        shapes.append(tuple(np.asarray(a, dtype=float).shape))
+    for name in sorted(kwargs):
+        shapes.append(tuple(np.asarray(kwargs[name], dtype=float).shape))
+    return tuple(shapes)
 
 
 def flatten(value: Any) -> np.ndarray:

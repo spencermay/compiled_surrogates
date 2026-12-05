@@ -62,7 +62,7 @@ from .breakeven import BreakEven, compute_break_even
 from .cache import ExactCache
 from .domain import Box
 from .eligibility import BallRegion, BoxRegion
-from .features import feature_row, flatten, stack_rows
+from .features import feature_row, flatten, input_shapes, stack_rows
 from .keys import call_key, identity_digest
 from .learning_curve import fit_learning_curve
 from .models import build_portfolio
@@ -645,6 +645,9 @@ class SurrogateFunction:
 
         X, Y = self._build_xy(obs)
         out_shape, out_scalar = self._output_template(obs[0].output)
+        # Native geometry of the varying inputs (feature-row order), for
+        # structure-aware models; flat models ignore it.
+        in_shapes = input_shapes(obs[0].args, obs[0].kwargs)
         rng = np.random.default_rng(seed)
         perm = rng.permutation(n)
         n_val = max(1, int(round(n * validation_fraction)))
@@ -678,6 +681,14 @@ class SurrogateFunction:
         candidates: list[CandidateResult] = []
         for mdl in portfolio:
             model_id = f"{self.identity}:{mdl.name}:r{run}"
+            if mdl.needs_input_shapes:
+                if n_sampled > 0:
+                    raise ValueError(
+                        f"model {mdl.name!r} is structure-aware and cannot "
+                        "use sampled data; prepare it with "
+                        "data_source='observed' from native-shaped inputs"
+                    )
+                mdl.set_input_shapes(in_shapes)
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
             )
