@@ -300,9 +300,7 @@ class PreparationReport:
         """
         be = cand.break_even
         row.pays_off = None if be is None else be.pays_off_best_case
-        row.calls_to_amortize = (
-            be.breakeven_calls_best if be is not None else None
-        )
+        row.breakeven_phrase = None if be is None else be.breakeven_phrase()
         if row.evidence == "measured":
             row.additional_prep_time_lo_s = 0.0
             row.additional_prep_time_hi_s = 0.0
@@ -324,7 +322,7 @@ class PreparationReport:
             f"Estimated additional cost to meet an error target "
             f"(validated on {self.validation_distribution} distribution):",
             f"  {'target':<14}{'candidate':<20}{'add.samples':<14}"
-            f"{'add.prep':<12}{'amortize':<16}{'evidence'}",
+            f"{'add.prep':<12}{'break-even':<20}{'evidence'}",
         ]
         for r in rows:
             tgt = f"{metric}<={r.target:g}"
@@ -345,17 +343,14 @@ class PreparationReport:
                     f"-{r.additional_prep_time_hi_s:.2g}s"
                 )
 
-            if r.pays_off is None:
-                amort = "-"
-            elif not r.pays_off:
-                amort = "never pays off"
-            elif r.calls_to_amortize is not None:
-                amort = f"~{r.calls_to_amortize:.0f} calls"
-            else:
-                amort = "-"
+            be = r.breakeven_phrase or "-"
 
             lines.append(
                 f"  {tgt:<14}{r.candidate:<20}{add:<14}{prep:<12}"
-                f"{amort:<16}{r.evidence}"
+                f"{be:<20}{r.evidence}"
             )
+        lines.append(
+            "  (break-even = future calls after activation to repay "
+            "preparation vs. exact+memoization)"
+        )
         return "\n".join(lines)

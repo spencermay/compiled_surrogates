@@ -186,9 +186,9 @@ class TargetForecast:
     additional_prep_time_hi_s: float | None = None
     """Forecast extra preparation time to gather+fit the additional
     samples (scaled from the candidate's measured fit time)."""
-    calls_to_amortize: float | None = None
-    """Future calls for the candidate to pay off vs. exact+memoization
-    (best-case break-even), or None when it never pays off."""
+    breakeven_phrase: str | None = None
+    """Readable break-even for the chosen candidate (same wording as the
+    review table): future calls after activation to repay preparation."""
     pays_off: bool | None = None
     """Whether the candidate pays off at all (None if cost not measured)."""
 

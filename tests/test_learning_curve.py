@@ -85,7 +85,7 @@ def test_forecast_table_carries_time_tradeoffs():
             assert r.additional_prep_time_hi_s is not None
     # the rendered summary shows the new columns
     s = report.forecast_summary()
-    assert "amortize" in s and "add.prep" in s
+    assert "break-even" in s and "add.prep" in s
 
 
 def test_unfitted_curve_targets_are_unsupported():

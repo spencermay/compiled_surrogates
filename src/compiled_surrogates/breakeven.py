@@ -86,6 +86,36 @@ class BreakEven:
     def pays_off_best_case(self) -> bool:
         return self.breakeven_calls_best is not None
 
+    def breakeven_phrase(self) -> str:
+        """Compact break-even cell, leading with the conservative figure.
+
+        Reads as "future surrogate-served calls, after activation, to
+        repay preparation vs. exact+memoization":
+
+        * "never"                 -- does not pay off even best-case;
+        * "immediate"             -- repays almost at once (<= 1 call);
+        * "~53-56 calls"          -- best and measured-OOD ends differ;
+        * "~53 calls"             -- ends equal, or OOD rate unsupported;
+        * "never (best case ~53)" -- pays off best-case but NOT at the
+          measured out-of-distribution rate (the conservative answer is
+          that it does not, with the best case shown for context).
+        """
+        if not self.pays_off_best_case:
+            return "never"
+        best = self.breakeven_calls_best
+        real = self.breakeven_calls_real
+
+        if self.ood_supported and real is None:
+            return "immediate" if best <= 1 else f"never (best case ~{best:.0f})"
+        if (
+            self.ood_supported
+            and real is not None
+            and round(real) != round(best)
+        ):
+            lo, hi = sorted((best, real))
+            return "immediate" if hi <= 1 else f"~{lo:.0f}-{hi:.0f} calls"
+        return "immediate" if best <= 1 else f"~{best:.0f} calls"
+
     @property
     def recommendation(self) -> str:
         """Plain recommendation about whether the surrogate pays off."""
