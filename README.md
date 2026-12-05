@@ -21,15 +21,24 @@ MVP complete (items 1–6):
   Gaussian process is gated to low input dimension (≤ 8) and sample count
   (≤ 2000) and reported as *skipped* with a reason when outside them.
 - **Bring your own model.** The core speaks a small NumPy protocol
-  (`fit` / `predict` / `fresh` / `name`), not the scikit-learn API, so
-  any backend works. `prepare(models=[...])` accepts a mix of built-in
-  names (`"polynomial"`, `"rbf"`, `"tree_ensemble"`, `"gaussian_process"`,
-  `"mlp"`), any scikit-learn-protocol estimator or `Pipeline` (also
-  xgboost / lightgbm / skorch, which subclass `BaseEstimator`), and any
-  `SurrogateModel` adapter. A scikit-learn estimator is auto-wrapped; a
-  non-scikit-learn backend (e.g. PyTorch) is supplied as a `SurrogateModel`
-  adapter rather than guessed at. Custom models get the whole lifecycle —
-  cost, eligibility, break-even, persistence — for free.
+  (`fit` / `predict` / `fresh` / `name`, plus optional `set_input_shapes`
+  and `save_to`/`load_from`), not the scikit-learn API, so any backend
+  works. `prepare(models=[...])` accepts a mix of built-in names
+  (`"polynomial"`, `"rbf"`, `"tree_ensemble"`, `"gaussian_process"`,
+  `"mlp"`, `"cnn"`), any scikit-learn-protocol estimator or `Pipeline`
+  (also xgboost / lightgbm / skorch), and any `SurrogateModel` adapter. A
+  scikit-learn estimator is auto-wrapped; a non-scikit-learn backend is a
+  `SurrogateModel` adapter rather than guessed at. Custom models get the
+  whole lifecycle — cost, eligibility, break-even, persistence — for free.
+- **Structured inputs and the CNN.** Each varying input's native geometry
+  is recorded (a `(20,20)` grid stays a grid, not 400 flat features) and
+  passed to structure-aware models via `set_input_shapes`; flat models
+  ignore it. `ConvNetModel` (`models=["cnn"]`) is a small convolutional
+  net over 1-D (sequence) or 2-D (grid) inputs, with PyTorch as an
+  **optional** dependency (`pip install 'compiled_surrogates[torch]'`)
+  imported lazily — requesting it without torch raises an actionable
+  error. It persists via `state_dict` (not joblib) and is **observed-data
+  only** (no active sampling of structured inputs).
 - `activate(model_id)` / `deactivate()`: route eligible inputs to a
   prepared surrogate; ineligible inputs fall back to exact execution.
   Eligibility is an implicit union-of-balls region around the training
@@ -100,11 +109,10 @@ passed positionally or by keyword. Artifact identity folds in only
 choice), so operational tuning (cache size, observation budget) can be
 changed at runtime without orphaning persisted models.
 
-Not yet implemented (next iterations): a convolutional model (needs
-structured/grid inputs); larger-parameter-space inputs; output
-compression (PCA / wavelets with reconstruction loss); online GP updates
-(rank-1 / fantasization, via a GPyTorch/BoTorch backend); and
-cross-validated model selection (variance via `sklearn.model_selection`).
+Not yet implemented (next iterations): output compression (PCA / wavelets
+with reconstruction loss, as a Pipeline stage); online GP updates (rank-1
+/ fantasization, via a GPyTorch/BoTorch backend); and cross-validated
+model selection (variance via `sklearn.model_selection`).
 
 ## Setup
 
