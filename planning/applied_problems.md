@@ -1,0 +1,11 @@
+PEtab Stiff ODE Benchmarks (petab-benchmark-problems)
+Standard workflows (PEtab.jl, pyPESTO) rely on multi-start gradient optimization and direct ODE integration with adjoints. Because stiff biological ODEs exhibit sharp likelihood ridges, non-identifiability, and frequent integrator failures across parameter space, a neural surrogate (predicting multi-condition trajectories or log-likelihoods, paired with a failure/stiffness classifier) is an open, high-impact target—especially for Bayesian MCMC where tens of thousands of calls are otherwise prohibitive.  
+
+MODIS Exact Matérn GP Log-Likelihood
+Spatial statistics papers almost always approximate the spatial covariance matrix (e.g., Vecchia, NNGP, SPDE) rather than putting a surrogate directly over the 3D–4D hyperparameter-to-log-likelihood map. Because the exact marginal log-likelihood is smooth in $(\sigma^2, \rho, \nu, \tau^2)$, a GP surrogate with active learning (or surrogate-accelerated MCMC) can map the posterior in ~50–150 exact $O(N^3)$ evaluations instead of 5,000+
+
+Catchment Runoff Calibration (SPOTPY + SWAT / CMF)
+SPOTPY ships with classical black-box samplers (SCE-UA, DE-MCz, MCMC, LHS) and has no built-in neural or GP surrogate acceleration. Hydrological runoff models have threshold nonlinearities (snowmelt, soil saturation) and output multi-year daily discharge series—making a neural surrogate (e.g., MLP/1D-CNN mapping 6–15 parameters to discharge or hydrological signatures) a natural fit for accelerating global sensitivity analysis and Bayesian calibration.
+
+Elliptic "Cookies" & 3D Nonlinear $p$-Poisson (UM-Bridge)
+UM-Bridge exposes raw PDE forward operators behind a clean HTTP interface specifically for benchmarking new UQ algorithms. While classical polynomial chaos, multi-level MCMC, and GP surrogates for failure probabilities have been demonstrated on parts of the suite, neural surrogates (particularly for the 3D nonlinear $p$-Poisson inverse problem and 8D Cookies benchmark) are not standard baselines yet.
