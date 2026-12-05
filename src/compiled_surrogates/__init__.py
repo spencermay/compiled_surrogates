@@ -30,6 +30,7 @@ from .diagnose import (
 from .domain import Box
 from .learning_curve import LearningCurve, TargetForecast
 from .models import (
+    CompressedOutputModel,
     ConvNetModel,
     SklearnModel,
     SurrogateModel,
@@ -58,6 +59,7 @@ __all__ = [
     "SurrogateModel",
     "SklearnModel",
     "ConvNetModel",
+    "CompressedOutputModel",
     "as_surrogate_model",
     "diagnose_surrogates",
     "Diagnosis",

@@ -65,7 +65,11 @@ from .eligibility import BallRegion, BoxRegion
 from .features import feature_row, flatten, input_shapes, stack_rows
 from .keys import call_key, identity_digest
 from .learning_curve import fit_learning_curve
-from .models import build_portfolio
+from .models import (
+    AUTO_COMPRESS_OUTPUTS_DIM,
+    CompressedOutputModel,
+    build_portfolio,
+)
 from .observations import Observation, ObservationStore
 from .registry import DEFAULT_ROOT, Registry
 from .report import CandidateResult, PreparationReport
@@ -559,6 +563,7 @@ class SurrogateFunction:
         learning_curve: bool = False,
         learning_curve_repeats: int = 3,
         wall_time_budget_s: float | None = None,
+        auto_compress_outputs: int | None = AUTO_COMPRESS_OUTPUTS_DIM,
     ) -> PreparationReport:
         """Fit the portfolio on training data and validate on a held-out set.
 
@@ -678,9 +683,16 @@ class SurrogateFunction:
         portfolio, skipped = build_portfolio(
             models, n_features=int(Xtr.shape[1]), n_samples=int(len(Xtr))
         )
+        # Auto-compress high-dimensional outputs: fit models in a PCA
+        # target space so training is cheaper. Off when disabled or when
+        # the output is small enough that compression does not help.
+        compress = (
+            auto_compress_outputs is not None
+            and int(Y.shape[1]) >= auto_compress_outputs
+        )
+
         candidates: list[CandidateResult] = []
         for mdl in portfolio:
-            model_id = f"{self.identity}:{mdl.name}:r{run}"
             if mdl.needs_input_shapes:
                 if n_sampled > 0:
                     raise ValueError(
@@ -689,6 +701,11 @@ class SurrogateFunction:
                         "data_source='observed' from native-shaped inputs"
                     )
                 mdl.set_input_shapes(in_shapes)
+            elif compress:
+                # Structure-aware models manage their own output head, so
+                # only flat models are wrapped.
+                mdl = CompressedOutputModel(mdl)
+            model_id = f"{self.identity}:{mdl.name}:r{run}"
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
             )

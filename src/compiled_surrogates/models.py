@@ -65,12 +65,18 @@ __all__ = [
     "GaussianProcessModel",
     "MLPModel",
     "ConvNetModel",
+    "CompressedOutputModel",
     "as_surrogate_model",
     "default_portfolio",
     "build_portfolio",
     "GP_MAX_DIM",
     "GP_MAX_SAMPLES",
+    "AUTO_COMPRESS_OUTPUTS_DIM",
 ]
+
+AUTO_COMPRESS_OUTPUTS_DIM = 50
+"""Default output dimension at or above which ``prepare`` auto-wraps
+portfolio models in PCA output compression (configurable per prepare)."""
 
 # Gates for the Gaussian process (both configurable via build_portfolio).
 GP_MAX_DIM = 8
@@ -376,6 +382,70 @@ class MLPModel(SurrogateModel):
     def _predict(self, X: np.ndarray) -> np.ndarray:
         pred = self._pipe.predict(X)
         return np.asarray(pred, dtype=float).reshape(X.shape[0], -1)
+
+
+class CompressedOutputModel(SurrogateModel):
+    """Wraps a model to fit on a PCA-compressed target space.
+
+    When a function's output is high-dimensional and its components are
+    correlated (low intrinsic rank), fitting a surrogate to predict every
+    output dimension is wasteful: a per-target model (e.g. a GP) pays for
+    each dimension, and even multi-output regressors fit a far wider
+    target than the data's rank warrants. This wrapper compresses ``Y`` to
+    a few principal components, fits the inner model to predict those, and
+    reconstructs full-dimensional predictions on the way out -- so the
+    inner model trains in a much smaller target space.
+
+    It is a plain ``SurrogateModel``: the inner model never knows it is
+    seeing compressed targets, and the eligibility / break-even /
+    persistence machinery treats the wrapper like any other model.
+    Predictions come back reconstructed in the original output space, so
+    all validation metrics are measured there.
+
+    The number of components adapts to the data: PCA keeps
+    ``variance_retained`` of the output variance, capped by
+    ``min(n_samples, n_targets)``.
+    """
+
+    def __init__(
+        self,
+        inner: "SurrogateModel",
+        variance_retained: float = 0.99,
+    ) -> None:
+        super().__init__()
+        self._inner_spec = inner
+        self.variance_retained = variance_retained
+        self.name = f"{inner.name}+pca"
+
+    def fresh(self) -> "CompressedOutputModel":
+        return CompressedOutputModel(
+            self._inner_spec.fresh(), self.variance_retained
+        )
+
+    def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:
+        from sklearn.decomposition import PCA
+
+        n, t = Y.shape
+        max_k = max(1, min(n, t))
+        # PCA with a variance target needs an integer cap; fit full then
+        # keep enough components to reach the variance threshold.
+        full = PCA(n_components=max_k).fit(Y)
+        cumvar = np.cumsum(full.explained_variance_ratio_)
+        k = int(np.searchsorted(cumvar, self.variance_retained) + 1)
+        k = min(max(k, 1), max_k)
+        self._pca = PCA(n_components=k).fit(Y)
+        self._k = k
+        Yc = self._pca.transform(Y)  # (n, k)
+        self._inner = self._inner_spec.fresh()
+        self._inner.fit(X, Yc)
+
+    def _predict(self, X: np.ndarray) -> np.ndarray:
+        pred_c = np.atleast_2d(self._inner.predict(X))
+        if pred_c.shape[0] != X.shape[0]:
+            pred_c = pred_c.reshape(X.shape[0], -1)
+        # reconstruct into the original output space
+        recon = self._pca.inverse_transform(pred_c)
+        return np.asarray(recon, dtype=float).reshape(X.shape[0], -1)
 
 
 def _require_torch():
