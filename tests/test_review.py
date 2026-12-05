@@ -181,19 +181,34 @@ def test_candidate_cell_gates_on_target():
             assert "see forecast" not in cell
 
 
-def test_forecast_breakeven_recomputed_with_extra_prep():
+def test_for_prep_amortizes_only_given_prep():
     from compiled_surrogates.breakeven import compute_break_even
 
     be = compute_break_even(
         c_exact=1.0, c_pred=0.1, prep_cost_s=1.0,
         repeat_rate=0.0, p_ood_hist=0.0, n_ood_eval=50,
     )
-    # baseline 1.0, surrogate 0.1 -> margin 0.9; prep 1.0 -> ~1.11 calls
-    base = be.breakeven_calls_best
-    # fold in 9.0s extra prep -> numerator 10.0 -> ~11.1 calls (10x more)
-    more = be.with_extra_prep(9.0).breakeven_calls_best
-    assert more > base
-    assert np.isclose(more, base * 10.0, rtol=1e-6)
+    # baseline 1.0, surrogate 0.1 -> margin 0.9 per call.
+    # for_prep(9.0) amortizes ONLY 9.0s (not the sunk 1.0) -> 9/0.9 = 10
+    calls = be.for_prep(9.0).breakeven_calls_best
+    assert np.isclose(calls, 10.0, rtol=1e-6)
+
+
+def test_forward_verdict_ignores_sunk_prep():
+    from compiled_surrogates.breakeven import compute_break_even
+
+    # cheaper per call -> immediate, regardless of (sunk) prep
+    cheap = compute_break_even(
+        c_exact=1.0, c_pred=0.1, prep_cost_s=100.0,
+        repeat_rate=0.0, p_ood_hist=0.0, n_ood_eval=50,
+    )
+    assert cheap.forward_verdict() == "immediate"
+    # more expensive per call than exact -> never worth using
+    pricey = compute_break_even(
+        c_exact=0.1, c_pred=1.0, prep_cost_s=0.0,
+        repeat_rate=0.0, p_ood_hist=0.0, n_ood_eval=50,
+    )
+    assert pricey.forward_verdict() == "not worth using"
 
 
 def test_no_review_by_default():

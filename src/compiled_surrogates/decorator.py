@@ -95,12 +95,6 @@ _NO_AUDIT = object()
 """Sentinel: this surrogate-served call was not audited."""
 
 
-def _breakeven_phrase(be) -> str:
-    """Review-table break-even cell. Delegates to ``BreakEven`` (shared
-    with the forecast table); ``n/a`` when exact cost was never measured."""
-    return "n/a" if be is None else be.breakeven_phrase()
-
-
 def _candidate_breakeven_cell(cand, target: float) -> str:
     """Break-even cell for the candidate table, gated on the error target.
 
@@ -113,7 +107,10 @@ def _candidate_breakeven_cell(cand, target: float) -> str:
         return "n/a"
     if cand.metrics.nrmse > target:
         return "see forecast (below target)"
-    return _breakeven_phrase(cand.break_even)
+    # Meets the target: the model is built, so its prep is sunk -> a
+    # forward use-it-or-not verdict, not an amortization of sunk cost.
+    be = cand.break_even
+    return "n/a" if be is None else be.forward_verdict()
 
 
 @dataclass

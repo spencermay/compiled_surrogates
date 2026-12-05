@@ -305,11 +305,13 @@ class PreparationReport:
             return
 
         if row.evidence == "measured":
-            # Target already met: no extra samples, break-even as measured.
+            # Target already met: the model exists, so its prep is sunk.
+            # Break-even ignores sunk cost -> a forward use-it-or-not
+            # verdict (immediate if cheaper per call, else not worth using).
             row.additional_prep_time_lo_s = 0.0
             row.additional_prep_time_hi_s = 0.0
             row.pays_off = be.pays_off_best_case
-            row.breakeven_phrase = be.breakeven_phrase()
+            row.breakeven_phrase = be.forward_verdict()
             return
 
         if row.evidence != "forecast":
@@ -317,19 +319,18 @@ class PreparationReport:
             # no meaningful break-even or prep estimate to report.
             return
 
-        # Forecast: reaching the target needs more samples, which cost more
-        # to gather and fit. Fold that additional preparation into the
-        # break-even so the reported figure is the break-even *at the
-        # target*, consistent with the add.samples / add.prep columns.
+        # Forecast: reaching the target needs a second prep step (more
+        # samples, refit). That prep is not yet spent, so break-even
+        # amortizes *only* that incremental prep -- the same quantity the
+        # add.prep column shows -- not the sunk prep of the current model.
         per_sample = cand.fit_time_s / max(1, cand.n_train)
         add_lo = (row.additional_samples_lo or 0) * per_sample
         add_hi = (row.additional_samples_hi or 0) * per_sample
         row.additional_prep_time_lo_s = add_lo
         row.additional_prep_time_hi_s = add_hi
-        # Use the upper (conservative) additional prep for the break-even.
-        be_at_target = be.with_extra_prep(add_hi)
-        row.pays_off = be_at_target.pays_off_best_case
-        row.breakeven_phrase = be_at_target.breakeven_phrase()
+        be_incremental = be.for_prep(add_hi)
+        row.pays_off = be_incremental.pays_off_best_case
+        row.breakeven_phrase = be_incremental.breakeven_phrase()
 
     def forecast_summary(
         self,
