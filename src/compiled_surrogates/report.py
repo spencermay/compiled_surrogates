@@ -65,10 +65,21 @@ class CandidateResult:
     implicit union-of-balls region."""
     domain_vectors: tuple[str, ...] = ()
     """Names in ``domain_spec`` declared as vectors."""
+    cv_std: float | None = None
+    """Std of per-fold error when selected by cross-validation; None for a
+    single-split evaluation. Feeds statistical tie-breaking in ``best``."""
+    cv_folds: int | None = None
+    """Number of CV folds completed (None for a single split)."""
 
     @property
     def ok(self) -> bool:
         return self.error is None and self.metrics is not None
+
+    @property
+    def total_cost_s(self) -> float:
+        """Fit + inference cost, the tie-breaker among statistically
+        indistinguishable candidates (cheaper wins)."""
+        return self.fit_time_s + self.predict_time_s
 
 
 @dataclass
@@ -104,8 +115,30 @@ class PreparationReport:
         return sorted(ok, key=lambda c: getattr(c.metrics, metric))
 
     def best(self, metric: str = "rmse") -> CandidateResult | None:
+        """Best candidate, with statistical tie-breaking toward lower cost.
+
+        The lowest-mean-error candidate is the anchor. Any candidate whose
+        error is within the anchor's cross-validation std of the anchor is
+        statistically indistinguishable from it; among that set the one
+        with the lowest total cost (fit + inference) wins, per the design
+        brief's "select using validation quality, preparation cost,
+        inference cost -- not accuracy alone." Without CV std (single
+        split), this reduces to lowest mean error.
+        """
         ranked = self.ranked(metric)
-        return ranked[0] if ranked else None
+        if not ranked:
+            return None
+        anchor = ranked[0]
+        tol = anchor.cv_std or 0.0
+        if tol <= 0.0:
+            return anchor
+        anchor_err = getattr(anchor.metrics, metric)
+        tied = [
+            c
+            for c in ranked
+            if getattr(c.metrics, metric) <= anchor_err + tol
+        ]
+        return min(tied, key=lambda c: c.total_cost_s)
 
     def candidate(self, model_id: str) -> CandidateResult | None:
         """Look up a candidate by its ``model_id`` (None if not found)."""

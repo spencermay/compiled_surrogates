@@ -137,9 +137,18 @@ passed positionally or by keyword. Artifact identity folds in only
 choice), so operational tuning (cache size, observation budget) can be
 changed at runtime without orphaning persisted models.
 
+- Cross-validated model selection (`prepare(cross_validation=k)`, opt-in,
+  off by default): k-fold CV (scikit-learn `KFold` for splitting, our
+  fit/predict loop per fold so any backend works) replaces the single
+  split — metrics come from out-of-fold predictions over all points, the
+  deployed model is fit on all data, and the per-fold spread (`cv_std`)
+  lets `best()` break statistical ties toward the cheaper model (fit +
+  inference cost), per "select on validation quality, preparation cost,
+  inference cost — not accuracy alone." Budget-aware (folds clamp to the
+  data).
+
 Not yet implemented (next iterations): online GP updates (rank-1 /
-fantasization, via a GPyTorch/BoTorch backend); and cross-validated model
-selection (variance via `sklearn.model_selection`).
+fantasization, via a GPyTorch/BoTorch backend).
 
 ## Setup
 

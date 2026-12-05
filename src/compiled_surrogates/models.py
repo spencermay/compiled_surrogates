@@ -498,6 +498,7 @@ class ConvNetModel(SurrogateModel):
 
     def set_input_shapes(self, shapes: tuple[tuple[int, ...], ...]) -> None:
         if self.input_shape is not None:
+            self._remember_shape()
             return  # explicit override wins
         if len(shapes) != 1:
             raise ValueError(
@@ -512,6 +513,12 @@ class ConvNetModel(SurrogateModel):
                 f"got native shape {shape}."
             )
         self.input_shape = shape
+        self._remember_shape()
+
+    def _remember_shape(self) -> None:
+        # Persist the resolved input geometry so fresh() copies (made by
+        # cross-validation and the learning curve) inherit it.
+        self._init_kwargs["input_shape"] = self.input_shape
 
     def _build_net(self, torch, nn, n_targets: int):
         spatial = self.input_shape

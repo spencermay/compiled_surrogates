@@ -66,6 +66,7 @@ from .features import feature_row, flatten, input_shapes, stack_rows
 from .keys import call_key, identity_digest
 from .learning_curve import fit_learning_curve
 from .compression import select_compressor
+from .cross_val import choose_n_folds, cross_validate_model
 from .models import (
     AUTO_COMPRESS_OUTPUTS_DIM,
     CompressedOutputModel,
@@ -567,6 +568,7 @@ class SurrogateFunction:
         auto_compress_outputs: int | None = AUTO_COMPRESS_OUTPUTS_DIM,
         error_target: float | None = None,
         compression_alpha: float = 0.5,
+        cross_validation: int | None = None,
     ) -> PreparationReport:
         """Fit the portfolio on training data and validate on a held-out set.
 
@@ -682,9 +684,20 @@ class SurrogateFunction:
             else None
         )
 
+        # Cross-validation is the default evaluation path (opt out with
+        # cross_validation=None or 1). The portfolio gate uses the full
+        # sample count under CV (every point trains in some fold).
+        use_cv = cross_validation is not None and cross_validation > 1 and (
+            n >= 2 * cross_validation
+        )
+        n_folds = (
+            choose_n_folds(n, cross_validation) if use_cv else 0
+        )
+        gate_n = n if use_cv else int(len(Xtr))
+
         run = next(self._prepare_counter)
         portfolio, skipped = build_portfolio(
-            models, n_features=int(Xtr.shape[1]), n_samples=int(len(Xtr))
+            models, n_features=int(X.shape[1]), n_samples=gate_n
         )
         # Auto-compress high-dimensional outputs: pick a compressor (PCA
         # or wavelet) and level *once*, model-free, against the error
@@ -747,17 +760,30 @@ class SurrogateFunction:
                     return factory
 
             model_id = f"{self.identity}:{mdl.name}:r{run}"
-            cand = self._evaluate_candidate(
-                model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
-            )
+            if use_cv:
+                cand = self._evaluate_candidate_cv(
+                    model_id, mdl, X, Y, out_shape, out_scalar,
+                    n_folds=n_folds, seed=seed, deadline=deadline,
+                )
+            else:
+                cand = self._evaluate_candidate(
+                    model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
+                )
             if cand.ok:
                 if domain is not None:
                     cand.domain_spec = {
                         k: list(v) for k, v in domain.specs.items()
                     }
                     cand.domain_vectors = tuple(sorted(domain.vectors))
+                # Under CV, predict_time_s is a per-fold mean over ~n/folds
+                # rows, so derive the per-row inference cost explicitly.
+                cv_c_pred = None
+                if use_cv and cand.cv_folds:
+                    fold_rows = max(1, cand.n_validation // (cand.cv_folds or 1))
+                    cv_c_pred = cand.predict_time_s / fold_rows
                 cand.break_even = self._candidate_break_even(
-                    cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval
+                    cand, c_exact, repeat_rate, p_ood_hist, n_ood_eval,
+                    c_pred=cv_c_pred,
                 )
                 if learning_curve:
                     cand.learning_curve = fit_learning_curve(
@@ -797,6 +823,7 @@ class SurrogateFunction:
                 "mean_exact_cost_s": self.stats.mean_exact_cost_s(),
                 "n_sampled": n_sampled,
                 "sample_cost_s": sample_cost_s,
+                "cross_validation": n_folds if use_cv else None,
                 "skipped_models": [
                     {"name": s.name, "reason": s.reason} for s in skipped
                 ],
@@ -967,22 +994,26 @@ class SurrogateFunction:
         repeat_rate: float,
         p_ood_hist: float | None,
         n_ood_eval: int,
+        c_pred: float | None = None,
     ) -> BreakEven | None:
         """Break-even for one candidate, or None if exact cost is unknown.
 
-        ``c_pred`` is the measured per-prediction cost: the candidate's
-        validation predict time divided by the number of validation rows.
-        ``prep_cost`` is its fit time. Both are measured during prepare.
+        ``c_pred`` is the measured per-prediction cost (per single input).
+        When not given, it is derived from the candidate's validation
+        predict time divided by its validation rows (the single-split
+        case). Under cross-validation the caller passes it explicitly,
+        since the recorded predict time is a per-fold mean.
         """
         if c_exact <= 0.0:
             # No exact evaluations were timed (e.g. all calls were cache
             # hits); a break-even against exact cost is not computable.
             return None
-        c_pred = (
-            cand.predict_time_s / cand.n_validation
-            if cand.n_validation
-            else 0.0
-        )
+        if c_pred is None:
+            c_pred = (
+                cand.predict_time_s / cand.n_validation
+                if cand.n_validation
+                else 0.0
+            )
         return compute_break_even(
             c_exact=c_exact,
             c_pred=c_pred,
@@ -1037,6 +1068,58 @@ class SurrogateFunction:
                 predict_time_s=0.0,
                 n_train=len(Xtr),
                 n_validation=len(Xval),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+    def _evaluate_candidate_cv(
+        self, model_id, mdl, X, Y, out_shape, out_scalar, *,
+        n_folds, seed, deadline,
+    ) -> CandidateResult:
+        """Evaluate a candidate by k-fold cross-validation.
+
+        Metrics come from the out-of-fold predictions over all points
+        (more held-out data than one split, nothing wasted); per-fold std
+        is kept for tie-breaking. The deployed model is then fit on *all*
+        the data, since CV has already estimated generalization.
+        """
+        try:
+            cv = cross_validate_model(
+                mdl.fresh, X, Y, n_folds=n_folds, metric="nrmse",
+                seed=seed, deadline=deadline,
+            )
+            if not cv.ok:
+                raise RuntimeError("cross-validation produced no folds")
+            metrics = compute_metrics(cv.oof_true, cv.oof_pred)
+            # Final model fit on ALL data for deployment/persistence.
+            t0 = time.perf_counter()
+            mdl.fit(X, Y)
+            final_fit_time = time.perf_counter() - t0
+            return CandidateResult(
+                model_id=model_id,
+                model_name=mdl.name,
+                metrics=metrics,
+                # prep cost = the real (full-data) fit; inference cost from
+                # the per-fold mean, scaled to one row.
+                fit_time_s=final_fit_time,
+                predict_time_s=cv.mean_predict_time_s,
+                n_train=len(X),
+                n_validation=len(cv.oof_true),
+                model=mdl,
+                train_X=X,
+                output_shape=out_shape,
+                output_scalar=out_scalar,
+                cv_std=cv.std_error,
+                cv_folds=cv.n_folds,
+            )
+        except Exception as exc:
+            return CandidateResult(
+                model_id=model_id,
+                model_name=mdl.name,
+                metrics=None,
+                fit_time_s=0.0,
+                predict_time_s=0.0,
+                n_train=len(X),
+                n_validation=0,
                 error=f"{type(exc).__name__}: {exc}",
             )
 
