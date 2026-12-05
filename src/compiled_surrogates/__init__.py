@@ -14,6 +14,12 @@ memoization baseline.
 from __future__ import annotations
 
 from .breakeven import BreakEven
+from .compression import (
+    Compressor,
+    PCACompressor,
+    WaveletCompressor,
+    select_compressor,
+)
 from .decorator import (
     AutoPolicy,
     MemoizationPolicy,
@@ -60,6 +66,10 @@ __all__ = [
     "SklearnModel",
     "ConvNetModel",
     "CompressedOutputModel",
+    "Compressor",
+    "PCACompressor",
+    "WaveletCompressor",
+    "select_compressor",
     "as_surrogate_model",
     "diagnose_surrogates",
     "Diagnosis",

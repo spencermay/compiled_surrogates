@@ -65,6 +65,7 @@ from .eligibility import BallRegion, BoxRegion
 from .features import feature_row, flatten, input_shapes, stack_rows
 from .keys import call_key, identity_digest
 from .learning_curve import fit_learning_curve
+from .compression import select_compressor
 from .models import (
     AUTO_COMPRESS_OUTPUTS_DIM,
     CompressedOutputModel,
@@ -564,6 +565,8 @@ class SurrogateFunction:
         learning_curve_repeats: int = 3,
         wall_time_budget_s: float | None = None,
         auto_compress_outputs: int | None = AUTO_COMPRESS_OUTPUTS_DIM,
+        error_target: float | None = None,
+        compression_alpha: float = 0.5,
     ) -> PreparationReport:
         """Fit the portfolio on training data and validate on a held-out set.
 
@@ -683,13 +686,27 @@ class SurrogateFunction:
         portfolio, skipped = build_portfolio(
             models, n_features=int(Xtr.shape[1]), n_samples=int(len(Xtr))
         )
-        # Auto-compress high-dimensional outputs: fit models in a PCA
-        # target space so training is cheaper. Off when disabled or when
-        # the output is small enough that compression does not help.
-        compress = (
+        # Auto-compress high-dimensional outputs: pick a compressor (PCA
+        # or wavelet) and level *once*, model-free, against the error
+        # target, so flat models train in a smaller target space. The
+        # choice is empirical: the compressor meeting the target with the
+        # fewest coefficients wins (an unordered output makes the wavelet
+        # reconstruct poorly, so PCA wins by itself).
+        compress_choice = None
+        if (
             auto_compress_outputs is not None
             and int(Y.shape[1]) >= auto_compress_outputs
-        )
+        ):
+            # No explicit target -> a lenient default that still trims a
+            # low-rank output (reconstruction <= ~10% nRMSE).
+            budget = error_target if error_target is not None else 0.2
+            out_geom = out_shape if out_shape else (int(Y.shape[1]),)
+            compress_choice = select_compressor(
+                Ytr, Yval,
+                output_shape=out_geom,
+                budget_nrmse=budget,
+                alpha=compression_alpha,
+            )
 
         candidates: list[CandidateResult] = []
         for mdl in portfolio:
@@ -701,10 +718,17 @@ class SurrogateFunction:
                         "data_source='observed' from native-shaped inputs"
                     )
                 mdl.set_input_shapes(in_shapes)
-            elif compress:
+            elif compress_choice is not None and (
+                compress_choice.compressor is not None
+            ):
                 # Structure-aware models manage their own output head, so
-                # only flat models are wrapped.
-                mdl = CompressedOutputModel(mdl)
+                # only flat models are wrapped. Each gets its own copy of
+                # the chosen compressor (same basis config, refit per fit).
+                import copy
+
+                mdl = CompressedOutputModel(
+                    mdl, copy.deepcopy(compress_choice.compressor)
+                )
             model_id = f"{self.identity}:{mdl.name}:r{run}"
             cand = self._evaluate_candidate(
                 model_id, mdl, Xtr, Ytr, Xval, Yval, out_shape, out_scalar
@@ -757,6 +781,22 @@ class SurrogateFunction:
                 "skipped_models": [
                     {"name": s.name, "reason": s.reason} for s in skipped
                 ],
+                "compression": (
+                    {
+                        "compressor": (
+                            compress_choice.compressor.name
+                            if compress_choice.compressor is not None
+                            else None
+                        ),
+                        "k": compress_choice.k,
+                        "reconstruction_nrmse": (
+                            compress_choice.reconstruction_nrmse
+                        ),
+                        "reason": compress_choice.reason,
+                    }
+                    if compress_choice is not None
+                    else None
+                ),
             },
         )
 

@@ -385,57 +385,41 @@ class MLPModel(SurrogateModel):
 
 
 class CompressedOutputModel(SurrogateModel):
-    """Wraps a model to fit on a PCA-compressed target space.
+    """Wraps a model to fit on a compressed target space.
 
-    When a function's output is high-dimensional and its components are
-    correlated (low intrinsic rank), fitting a surrogate to predict every
-    output dimension is wasteful: a per-target model (e.g. a GP) pays for
-    each dimension, and even multi-output regressors fit a far wider
-    target than the data's rank warrants. This wrapper compresses ``Y`` to
-    a few principal components, fits the inner model to predict those, and
+    When a function's output is high-dimensional and redundant (low
+    intrinsic rank, or smooth/structured), fitting a surrogate to predict
+    every output dimension is wasteful. This wrapper compresses ``Y`` with
+    a chosen :class:`~compiled_surrogates.compression.Compressor` (PCA or
+    wavelet), fits the inner model to predict the coefficients, and
     reconstructs full-dimensional predictions on the way out -- so the
     inner model trains in a much smaller target space.
 
-    It is a plain ``SurrogateModel``: the inner model never knows it is
-    seeing compressed targets, and the eligibility / break-even /
-    persistence machinery treats the wrapper like any other model.
-    Predictions come back reconstructed in the original output space, so
-    all validation metrics are measured there.
-
-    The number of components adapts to the data: PCA keeps
-    ``variance_retained`` of the output variance, capped by
-    ``min(n_samples, n_targets)``.
+    The compressor is selected *before* fitting, against the error target
+    (see ``compression.select_compressor``), so compression never eats
+    more than its allotted share of the error budget. The inner model
+    never knows it sees compressed targets; predictions come back in the
+    original output space, so all validation metrics measure there.
     """
 
-    def __init__(
-        self,
-        inner: "SurrogateModel",
-        variance_retained: float = 0.99,
-    ) -> None:
+    def __init__(self, inner: "SurrogateModel", compressor) -> None:
         super().__init__()
         self._inner_spec = inner
-        self.variance_retained = variance_retained
-        self.name = f"{inner.name}+pca"
+        self._compressor = compressor
+        self.name = f"{inner.name}+{compressor.name}"
 
     def fresh(self) -> "CompressedOutputModel":
+        # The compressor carries a fitted basis; refit it in _fit from the
+        # fresh training data, so fresh() just clones the configuration.
+        import copy
+
         return CompressedOutputModel(
-            self._inner_spec.fresh(), self.variance_retained
+            self._inner_spec.fresh(), copy.deepcopy(self._compressor)
         )
 
     def _fit(self, X: np.ndarray, Y: np.ndarray) -> None:
-        from sklearn.decomposition import PCA
-
-        n, t = Y.shape
-        max_k = max(1, min(n, t))
-        # PCA with a variance target needs an integer cap; fit full then
-        # keep enough components to reach the variance threshold.
-        full = PCA(n_components=max_k).fit(Y)
-        cumvar = np.cumsum(full.explained_variance_ratio_)
-        k = int(np.searchsorted(cumvar, self.variance_retained) + 1)
-        k = min(max(k, 1), max_k)
-        self._pca = PCA(n_components=k).fit(Y)
-        self._k = k
-        Yc = self._pca.transform(Y)  # (n, k)
+        self._compressor.fit(Y)
+        Yc = self._compressor.transform(Y)
         self._inner = self._inner_spec.fresh()
         self._inner.fit(X, Yc)
 
@@ -443,8 +427,7 @@ class CompressedOutputModel(SurrogateModel):
         pred_c = np.atleast_2d(self._inner.predict(X))
         if pred_c.shape[0] != X.shape[0]:
             pred_c = pred_c.reshape(X.shape[0], -1)
-        # reconstruct into the original output space
-        recon = self._pca.inverse_transform(pred_c)
+        recon = self._compressor.inverse_transform(pred_c)
         return np.asarray(recon, dtype=float).reshape(X.shape[0], -1)
 
 

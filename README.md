@@ -39,16 +39,24 @@ MVP complete (items 1–6):
   imported lazily — requesting it without torch raises an actionable
   error. It persists via `state_dict` (not joblib) and is **observed-data
   only** (no active sampling of structured inputs).
-- **Automatic output compression.** When a function's output is
-  high-dimensional (≥ `auto_compress_outputs`, default 50), `prepare`
-  transparently wraps each flat model in `CompressedOutputModel`: it fits
-  a PCA to the targets (keeping 99% of variance, so the component count
-  adapts to the output's intrinsic rank), trains the inner model in that
-  smaller target space, and reconstructs full-dimensional predictions on
-  predict. Training a low-rank high-dimensional output speeds up sharply
-  (e.g. ~11× for a per-target GP) with negligible accuracy loss. All
-  validation metrics are measured in the original output space. Disable
-  with `auto_compress_outputs=None`.
+- **Automatic output compression (PCA or wavelet, target-driven).** When
+  a function's output is high-dimensional (≥ `auto_compress_outputs`,
+  default 50), `prepare` compresses the target space so flat models train
+  faster, reconstructing full-dimensional predictions on predict (all
+  metrics measured in the original space). The compressor is chosen
+  **empirically**: PCA (optimal data-learned linear basis) and a wavelet
+  transform (fixed multiresolution basis, using the output's native
+  geometry) are both measured model-free on held-out outputs, and the one
+  reaching the target with the fewest coefficients wins — an unordered
+  output selects PCA, a scarce-sample or sparsely-structured one may
+  select wavelet. The retained level is **tied to the error target**:
+  compression may consume at most `compression_alpha` (default 0.5) of the
+  error budget, so reconstruction error stays well under the surrogate's
+  own error; the level is found by binary search over coefficient count.
+  `diagnose_surrogates` forwards its acceptance threshold as this target
+  automatically. Training a low-rank high-dimensional output speeds up
+  sharply (e.g. ~11× for a per-target GP). Disable with
+  `auto_compress_outputs=None`.
 - `activate(model_id)` / `deactivate()`: route eligible inputs to a
   prepared surrogate; ineligible inputs fall back to exact execution.
   Eligibility is an implicit union-of-balls region around the training
@@ -119,11 +127,11 @@ passed positionally or by keyword. Artifact identity folds in only
 choice), so operational tuning (cache size, observation budget) can be
 changed at runtime without orphaning persisted models.
 
-Not yet implemented (next iterations): reconstruction-loss reporting for
-output compression (the compression runs; its truncation error is not yet
-surfaced as a separate evidence component); online GP updates (rank-1 /
-fantasization, via a GPyTorch/BoTorch backend); and cross-validated model
-selection (variance via `sklearn.model_selection`).
+Not yet implemented (next iterations): folding compression error into the
+learning-curve forecast (splitting the error floor into model-vs-
+compression, reusing the compressor sweep's measurements); online GP
+updates (rank-1 / fantasization, via a GPyTorch/BoTorch backend); and
+cross-validated model selection (variance via `sklearn.model_selection`).
 
 ## Setup
 

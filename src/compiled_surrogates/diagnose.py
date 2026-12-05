@@ -145,6 +145,14 @@ def diagnose_surrogates(
     if domain is not None and max_new_exact_calls > 0:
         data_source = "observed+sampled"
 
+    # Forward the acceptance threshold as the output-compression target, so
+    # compression never consumes more than its share of the error budget
+    # the user actually cares about.
+    acc = acceptance or {"metric": "nrmse", "threshold": 0.05}
+    err_target = (
+        acc.get("threshold") if acc.get("metric", "nrmse") == "nrmse" else None
+    )
+
     report = fn.prepare(
         context=context,
         data_source=data_source,
@@ -153,6 +161,7 @@ def diagnose_surrogates(
         models=models,
         learning_curve=learning_curve,
         wall_time_budget_s=wall_time_budget_s,
+        error_target=err_target,
         seed=seed,
     )
 
