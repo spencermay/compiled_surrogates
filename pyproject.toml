@@ -24,6 +24,9 @@ dev = [
 torch = [
     "torch>=2.0",
 ]
+examples = [
+    "scikit-fem>=9",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
