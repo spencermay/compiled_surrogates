@@ -217,10 +217,11 @@ def test_candidate_cell_gates_on_target():
     for c in rep.ranked(metric="nrmse"):
         cell = _candidate_breakeven_cell(c, target=0.05)
         if c.metrics.nrmse > 0.05:
-            assert cell == "see forecast (below target)"
+            # below target -> dash, not a misleading break-even number
+            assert cell == "—"
         else:
-            # meets target -> a real break-even phrase, not the pointer
-            assert "see forecast" not in cell
+            # meets target -> a real break-even phrase, not a dash
+            assert cell != "—"
 
 
 def test_for_prep_amortizes_only_given_prep():

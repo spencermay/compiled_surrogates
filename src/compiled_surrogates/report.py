@@ -193,34 +193,99 @@ class PreparationReport:
 
     # -- display ----------------------------------------------------------
 
-    def summary(self) -> str:
-        lines = [
+    def summary(
+        self, detail: str = "compact", target: float = 0.05
+    ) -> str:
+        """Render the report as text.
+
+        ``detail="compact"`` (default) prints a one-row-per-candidate
+        table — the common case for a notebook or a review prompt.
+        ``detail="full"`` adds the per-candidate break-even breakdown
+        (measured costs, best-case and OOD forecasts) under each row.
+
+        ``target`` is the error bar (nrmse) used for the ``target?``
+        column and to decide whether a candidate's break-even is shown;
+        it has no effect in ``detail="full"``, which always prints the
+        raw break-even block.
+        """
+        if detail not in ("compact", "full"):
+            raise ValueError("detail must be 'compact' or 'full'")
+        header = [
             f"Preparation report [{self.identity}] "
             f"(data_source={self.data_source})",
             f"  observations={self.n_observations} "
             f"train={self.n_train} validation={self.n_validation}",
         ]
         if self.insufficient:
-            lines.append(f"  INSUFFICIENT: {self.message}")
+            header.append(f"  INSUFFICIENT: {self.message}")
+            return "\n".join(header)
+
+        if detail == "full":
+            lines = header
+            for c in self.candidates:
+                if c.ok and c.metrics is not None:
+                    m = c.metrics
+                    lines.append(
+                        f"  {c.model_name:<14} [{c.model_id}] "
+                        f"rmse={m.rmse:.4g} nrmse={m.nrmse:.4g} "
+                        f"max_err={m.max_error:.4g} fit={c.fit_time_s:.3g}s "
+                        f"predict={c.predict_time_s:.3g}s"
+                    )
+                    if c.break_even is not None:
+                        lines.append(c.break_even.summary())
+                else:
+                    lines.append(f"  {c.model_name:<14} FAILED: {c.error}")
+            for s in self.meta.get("skipped_models", []):
+                lines.append(f"  {s['name']:<14} SKIPPED: {s['reason']}")
+            if any(c.learning_curve is not None for c in self.candidates):
+                lines.append("")
+                lines.append(self.forecast_summary())
             return "\n".join(lines)
-        for c in self.candidates:
-            if c.ok and c.metrics is not None:
-                m = c.metrics
-                lines.append(
-                    f"  {c.model_name:<14} [{c.model_id}] rmse={m.rmse:.4g} "
-                    f"nrmse={m.nrmse:.4g} max_err={m.max_error:.4g} "
-                    f"fit={c.fit_time_s:.3g}s predict={c.predict_time_s:.3g}s"
-                )
-                if c.break_even is not None:
-                    lines.append(c.break_even.summary())
+
+        return "\n".join(header + self._candidate_table(target))
+
+    def _candidate_table(self, target: float) -> list[str]:
+        """Compact one-row-per-candidate table (best first by nrmse).
+
+        Shared by ``summary(detail="compact")`` and the review prompt so
+        the two never drift. A ``target?`` column marks whether each
+        candidate meets the error bar; break-even is shown only for
+        candidates that meet it (an un-meetable model cannot be activated
+        as-is, so amortizing its prep is not a meaningful number here).
+        """
+        ranked = self.ranked(metric="nrmse")
+        lines = [
+            f"  {'model':<18}{'nrmse':<10}{'max_err':<10}{'fit':<9}"
+            f"{'predict':<10}{'target?':<9}{'break-even'}"
+        ]
+        for c in ranked:
+            m = c.metrics
+            meets = m.nrmse <= target
+            flag = "yes" if meets else "no"
+            if not meets:
+                be = "—"
+            elif c.break_even is None:
+                be = "n/a"
             else:
-                lines.append(f"  {c.model_name:<14} FAILED: {c.error}")
+                be = c.break_even.forward_verdict()
+            lines.append(
+                f"  {c.model_name:<18}{m.nrmse:<10.4g}{m.max_error:<10.4g}"
+                f"{c.fit_time_s:<9.3g}{c.predict_time_s:<10.3g}"
+                f"{flag:<9}{be}"
+            )
+        for c in self.candidates:
+            if not c.ok:
+                lines.append(f"  {c.model_name:<18}FAILED: {c.error}")
         for s in self.meta.get("skipped_models", []):
-            lines.append(f"  {s['name']:<14} SKIPPED: {s['reason']}")
+            lines.append(f"  {s['name']:<18}SKIPPED: {s['reason']}")
+        lines.append(
+            f"  target? = meets nrmse<={target:g}; break-even = future "
+            "calls to repay prep vs. exact+memoization"
+        )
         if any(c.learning_curve is not None for c in self.candidates):
             lines.append("")
             lines.append(self.forecast_summary())
-        return "\n".join(lines)
+        return lines
 
     def break_even_summary(self, metric: str = "rmse") -> str:
         """Break-even detail for the best candidate (by ``metric``)."""

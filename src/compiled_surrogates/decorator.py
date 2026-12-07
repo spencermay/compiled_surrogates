@@ -106,7 +106,7 @@ def _candidate_breakeven_cell(cand, target: float) -> str:
     if cand.metrics is None:
         return "n/a"
     if cand.metrics.nrmse > target:
-        return "see forecast (below target)"
+        return "—"
     # Meets the target: the model is built, so its prep is sunk -> a
     # forward use-it-or-not verdict, not an amortization of sunk cost.
     be = cand.break_even
@@ -634,11 +634,18 @@ class SurrogateFunction:
     ) -> None:
         """Print the report and prompt for a decision.
 
+        Shows the compact candidate table (best first, with a ``target?``
+        column and break-even for candidates that meet the target). When a
+        learning curve is available it also prints the cost-to-target
+        forecast; both come from ``report.summary(detail="compact")``.
+
         Options: a candidate number to accept and activate it, ``Y`` to
         accept the best, ``N`` to decline (continue using exactly / the
-        current surrogate), or ``L`` to compute learning-curve forecasts
-        and re-prompt. ``_input``/``_print`` are injectable for testing;
-        resolved at call time so ``builtins.input`` can be mocked.
+        current surrogate), ``M`` to settle on memoization only, ``D`` to
+        print the full per-candidate break-even detail, or ``L`` to
+        compute learning-curve forecasts and re-prompt. ``_input``/
+        ``_print`` are injectable for testing; resolved at call time so
+        ``builtins.input`` can be mocked.
         """
         _input = _input or input
         _print = _print or print
@@ -646,38 +653,19 @@ class SurrogateFunction:
         candidates = report.ranked(metric="nrmse")
         while True:
             _print("\n" + "=" * 70)
-            _print(report.summary())
+            _print(report.summary(detail="compact", target=target))
             _print("=" * 70)
-            n_obs = report.n_observations
-            _print(
-                f"Candidates (best first), nrmse on {n_obs} observations "
-                "so far:"
-            )
-            _print(
-                f"  {'#':<4}{'model':<20}{'nrmse':<11}{'fit':<9}"
-                f"{'predict':<10}{'break-even'}"
-            )
-            for i, c in enumerate(candidates, 1):
-                _print(f"  {'[' + str(i) + ']':<4}{c.model_name:<20}"
-                       f"{c.metrics.nrmse:<11.4g}{c.fit_time_s:<9.3g}"
-                       f"{c.predict_time_s:<10.3g}"
-                       f"{_candidate_breakeven_cell(c, target)}")
-            _print(
-                f"  break-even = future calls after activation to repay "
-                f"prep, to reach nrmse<={target:g}"
-            )
-            _print(
-                "  (models below the target: see the forecast table for "
-                "what reaching it would take)"
-            )
             has_lc = any(c.learning_curve is not None for c in candidates)
             lc_opt = "" if has_lc else " | L=learning-curve forecast"
             prompt = (
                 f"Accept model [1-{len(candidates)}] | Y=accept best | "
-                f"N=not now | M=use memoization only{lc_opt}: "
+                f"N=not now | M=memoization only | D=details{lc_opt}: "
             )
             choice = str(_input(prompt)).strip().lower()
 
+            if choice == "d":
+                _print("\n" + report.summary(detail="full"))
+                continue
             if choice == "n":
                 _print("Not now. Continuing unchanged; will ask again.")
                 return
