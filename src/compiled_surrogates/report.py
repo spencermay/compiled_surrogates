@@ -254,8 +254,15 @@ class PreparationReport:
         as-is, so amortizing its prep is not a meaningful number here).
         """
         ranked = self.ranked(metric="nrmse")
+        # Widen the name column to fit compressed-model names like
+        # "gaussian_process+pca" (20 chars); +2 guarantees a gap so a long
+        # name never collides with the next column.
+        name_w = max(
+            [22]
+            + [len(c.model_name) + 2 for c in self.candidates if c.model_name]
+        )
         lines = [
-            f"  {'model':<18}{'nrmse':<10}{'max_err':<10}{'fit':<9}"
+            f"  {'model':<{name_w}}{'nrmse':<10}{'max_err':<10}{'fit':<9}"
             f"{'predict':<10}{'target?':<9}{'break-even'}"
         ]
         for c in ranked:
@@ -269,15 +276,15 @@ class PreparationReport:
             else:
                 be = c.break_even.forward_verdict()
             lines.append(
-                f"  {c.model_name:<18}{m.nrmse:<10.4g}{m.max_error:<10.4g}"
-                f"{c.fit_time_s:<9.3g}{c.predict_time_s:<10.3g}"
-                f"{flag:<9}{be}"
+                f"  {c.model_name:<{name_w}}{m.nrmse:<10.4g}"
+                f"{m.max_error:<10.4g}{c.fit_time_s:<9.3g}"
+                f"{c.predict_time_s:<10.3g}{flag:<9}{be}"
             )
         for c in self.candidates:
             if not c.ok:
-                lines.append(f"  {c.model_name:<18}FAILED: {c.error}")
+                lines.append(f"  {c.model_name:<{name_w}}FAILED: {c.error}")
         for s in self.meta.get("skipped_models", []):
-            lines.append(f"  {s['name']:<18}SKIPPED: {s['reason']}")
+            lines.append(f"  {s['name']:<{name_w}}SKIPPED: {s['reason']}")
         lines.append(
             f"  target? = meets nrmse<={target:g}; break-even = future "
             "calls to repay prep vs. exact+memoization"
@@ -414,7 +421,11 @@ class PreparationReport:
             if r.evidence == "measured":
                 add = "0"
             elif r.evidence == "forecast":
-                add = f"{r.additional_samples_lo}-{r.additional_samples_hi}"
+                lo, hi = r.additional_samples_lo, r.additional_samples_hi
+                # A zero-width band is one number, not a range (e.g. a
+                # tier-3 joint forecast that needs no extra samples at the
+                # finer compression level shows "0", not "0-0").
+                add = f"{lo}" if lo == hi else f"{lo}-{hi}"
             else:
                 add = "unknown"
 

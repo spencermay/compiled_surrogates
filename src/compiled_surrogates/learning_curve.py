@@ -221,10 +221,26 @@ def _sizes(n_train: int) -> list[int]:
 def _fit_power_law(
     ns: np.ndarray, errs: np.ndarray
 ) -> tuple[float, float, float] | None:
-    """Fit E_inf + a n^-b; return params or None if the fit is implausible."""
+    """Fit E_inf + a n^-b; return params or None if the fit is implausible.
+
+    The fit is **weighted toward the larger-n points** (via ``sigma`` ∝
+    1/n). An unweighted fit lets the small-n, high-error points dominate
+    the least-squares residual and drags the fitted slope/floor toward the
+    steep early regime -- but the forecast extrapolates from the *largest*
+    n we have, so the fit must honor the local behavior there. Recency
+    weighting makes the extrapolation anchor on the slope we are actually
+    standing on, which is where the forecast is both most used and (unweighted)
+    most biased.
+    """
     try:
+        ns = ns.astype(float)
+        errs = errs.astype(float)
         e0 = float(max(errs.min() * 0.5, 0.0))
         a0 = float(max(errs.max() - e0, 1e-6))
+        # sigma is curve_fit's per-point std (smaller => more influence);
+        # sigma ∝ 1/n weights larger samples more. Normalized so the
+        # average weight is ~1 (keeps p0/bounds scaling intuitive).
+        sigma = (ns.mean() / ns)
         with warnings.catch_warnings():
             # We use only the fitted parameters, never the covariance, so
             # "Covariance of the parameters could not be estimated" (raised
@@ -233,9 +249,11 @@ def _fit_power_law(
             warnings.simplefilter("ignore", OptimizeWarning)
             popt, _ = curve_fit(
                 _power_law,
-                ns.astype(float),
-                errs.astype(float),
+                ns,
+                errs,
                 p0=[e0, a0, 0.5],
+                sigma=sigma,
+                absolute_sigma=False,
                 bounds=([0.0, 0.0, 0.05], [errs.max(), np.inf, 5.0]),
                 maxfev=10000,
             )
@@ -511,6 +529,18 @@ def _forecast_one(curve, current_error, t, n_full, alpha) -> TargetForecast:
                    note=(f"forecast needs ~{n_star:.0f} samples, beyond "
                          f"{MAX_EXTRAPOLATION_FACTOR:g}x the {n_full} "
                          "available (extrapolation too far)"))
+    # The fit predicts the target is reachable at n* <= the data we already
+    # have -- yet the measured held-out error (checked first, above) did
+    # NOT meet the target. That is the fitted curve contradicting the
+    # measurement near the current sample floor, exactly where a power law
+    # is least reliable. Trust the measurement: report that we cannot
+    # support the target, never a confident "0 more samples".
+    if n_star <= n_full:
+        return _mk(curve, t, "unsupported",
+                   note=(f"fit is over-optimistic near the current sample "
+                         f"floor (predicts n*~{n_star:.0f} <= {n_full} "
+                         "available, but the measured error has not met the "
+                         "target); treat as not yet achievable"))
     lo, hi = _band(n_star, n_full)
     return _mk(curve, t, "forecast", additional_samples_lo=lo,
                additional_samples_hi=hi,
