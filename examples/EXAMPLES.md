@@ -43,39 +43,54 @@ to the exact Gaussian marginal log-likelihood of a fixed synthetic
 spatial field. Each exact call is an `O(N³)` dense Cholesky, so the map
 is genuinely expensive, smooth, and low-dimensional — the Gaussian
 process surrogate's ideal regime. The spatial locations and values are
-the fixed `context`.
+the fixed `context`. The field size `N` is a parameter
+(`main(n_field=...)`); the default `N=800` makes one exact call ~0.4 s,
+and the O(N³) cost grows sharply from there (N=1500 ≈ 1.4 s, N=2500 ≈ 4 s),
+so the payoff below only gets more decisive as N rises.
+
+The example frames break-even as the decision a user actually faces: a
+hyperparameter analysis (Bayesian inference, a profile-likelihood grid)
+makes thousands of these calls, so the question is whether a one-off
+sampling cost repays itself over that run.
 
 ```
-Exact log-likelihood at the true hyperparameters: 66.24
-One exact evaluation took ~16.4 ms (N=400 dense Cholesky)
+One exact evaluation took ~406 ms (N=800 dense Cholesky)
+A typical hyperparameter analysis makes ~5000 such calls:
+  exact-only:        ~5 min (5000 x 61 ms)
+  surrogate upfront: ~0.3 min to draw 312 exact samples, then <1 ms/call
 ...
+  model             nrmse     max_err   fit      predict   target?  break-even
+  gaussian_process  0.02433   95.61     0.292    0.000355  yes      immediate
+  rbf               0.1297    844       0.00107  0.000251  no       —
+  ...
 Estimated additional cost to meet an error target (validated on declared input domain distribution):
   target        candidate           add.samples   add.prep    break-even          evidence
   nrmse<=0.05   gaussian_process    0             0s          immediate           measured
-  nrmse<=0.02   gaussian_process    217-661       0.36-1.1s   ~11 calls           forecast
-  nrmse<=0.01   gaussian_process    646-1457      1.1-2.4s    ~25 calls           forecast
+  nrmse<=0.02   gaussian_process    492-1115      0.61-1.4s   ~4 calls            forecast
+  nrmse<=0.01   gaussian_process    1253-2529     1.6-3.1s    ~8 calls            forecast
 Diagnosis: use_surrogate
-  gaussian_process meets the target (nrmse=0.0306) and pays off after ~5 calls (best case)
+  gaussian_process meets the target (nrmse=0.0243) and pays off after ~1 calls (best case)
   model_id: 136fb3ec6d6301dc:gaussian_process:r0
-  suggested config:
-    - cache max_entries -> 501 (seen ~401 distinct inputs; sized with 25% headroom)
-    - observation max_samples -> 602 (accuracy plateaus near 301 samples)
-    - model -> "gaussian_process" (bake-off winner)
 --- surrogate vs. exact at a fresh hyperparameter point ---
-surrogate: 50.176  (0.53 ms)
-exact:     49.735  (102.02 ms)
-abs error: 0.441
+surrogate: 195.928  (0.32 ms)
+exact:     198.065  (405.78 ms)
+abs error: 2.14
 ```
 
-The GP meets the 0.05 target (nrmse 0.031) and a surrogate call runs in
-~0.5 ms against ~100 ms exact — roughly 200× faster for an absolute
-error of 0.44 on a log-likelihood near 50.
+The GP meets the 0.05 target (nrmse 0.024); a surrogate call runs in
+~0.3 ms against ~0.4 s exact, so the ~0.3 min of upfront sampling repays
+itself almost immediately against a 5-minute exact-only run. The nuance
+the report surfaces: the surrogate wins *now* at the 0.05 bar, but
+tightening to nrmse 0.01 would cost ~1250 more exact samples — and the
+fresh-point check shows the honest price of approximation (abs error
+2.14 on a log-likelihood near 198). The accuracy you accept is explicit,
+not hidden.
 
 ## 2. Elliptic "Cookies" PDE solution field → `use_surrogate`
 
 Solves `-div(a(x;θ)∇u) = f` on the unit square with eight circular
 inclusions, each diffusivity set by one entry of an 8-D `θ`. The forward
-solve is a real finite-element computation (via the BSD-licensed
+solve is a real finite-element computation (via 
 [scikit-fem](https://github.com/kinnala/scikit-fem)); the output is the
 solution interpolated onto a 32×32 grid. At 1024 output values the
 automatic output-compression path fires (every candidate below is

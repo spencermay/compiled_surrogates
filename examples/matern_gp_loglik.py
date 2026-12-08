@@ -137,8 +137,22 @@ def gp_log_likelihood(theta, locations, values):
 # Walkthrough.
 # --------------------------------------------------------------------------
 
-def main() -> None:
-    locations, values = make_spatial_dataset(n=400, seed=0)
+def main(n_field: int = 800, n_samples: int | None = None) -> None:
+    """Run the walkthrough on an ``n_field``-point spatial field.
+
+    ``n_field`` is the GP size N: each exact call is an O(N^3) dense
+    Cholesky, so the per-call cost (and the payoff) scale sharply with it.
+    The default N=800 (~0.4 s/call) runs the whole demo in a couple of
+    minutes while being unmistakably expensive; raise it to make the win
+    more dramatic at the cost of a longer run. ``n_samples`` defaults to a
+    budget that keeps the active-sampling phase bounded as N grows.
+    """
+    if n_samples is None:
+        # Keep the sampling phase to a couple of minutes: fewer exact draws
+        # as each one gets more expensive. At N=800 this is ~300 samples.
+        n_samples = max(150, min(400, int(250_000 / n_field)))
+
+    locations, values = make_spatial_dataset(n=n_field, seed=0)
     context = {"locations": locations, "values": values}
 
     # Cost of a single exact evaluation, so the payoff below is concrete.
@@ -148,8 +162,26 @@ def main() -> None:
     )
     exact_s = time.perf_counter() - t0
     print(f"Exact log-likelihood at the true hyperparameters: {ll_true:.2f}")
-    print(f"One exact evaluation took ~{exact_s * 1e3:.1f} ms "
-          f"(N={len(values)} dense Cholesky)\n")
+    print(f"One exact evaluation took ~{exact_s * 1e3:.0f} ms "
+          f"(N={len(values)} dense Cholesky)")
+
+    # Reframe break-even as the decision the user actually faces: an
+    # exact-only workflow (e.g. Bayesian hyperparameter inference or a
+    # profile-likelihood grid) spends this many calls; the surrogate pays a
+    # one-off sampling cost, then predicts in well under a millisecond.
+    typical_calls = 5000
+    exact_workflow_s = typical_calls * exact_s
+    sampling_s = n_samples * exact_s
+    print(
+        f"A typical hyperparameter analysis makes ~{typical_calls} such "
+        f"calls:\n"
+        f"  exact-only:        ~{exact_workflow_s / 60:.0f} min "
+        f"({typical_calls} x {exact_s * 1e3:.0f} ms)\n"
+        f"  surrogate upfront: ~{sampling_s / 60:.1f} min to draw "
+        f"{n_samples} exact samples, then <1 ms/call\n"
+        f"The diagnosis below measures whether that trade actually pays "
+        f"off, and after how many calls.\n"
+    )
 
     # The declared hyperparameter domain, on the log scale. 4-D, so the
     # Gaussian-process surrogate is eligible. These bounds bracket the
@@ -169,16 +201,18 @@ def main() -> None:
     # exact -- with a measured break-even. The surrogate is validated
     # across the declared input domain (not just observed usage) because a
     # domain was supplied.
-    n_samples = 400
     print(f"Running diagnose_surrogates (this draws ~{n_samples} exact "
-          "samples; takes under a minute)...\n")
+          f"samples over the Box; ~{sampling_s / 60:.1f} min at this N)...\n")
     diagnosis = diagnose_surrogates(
         gp_log_likelihood,
         context=context,
         domain=domain,
         max_new_exact_calls=n_samples,
         acceptance={"metric": "nrmse", "threshold": 0.05},
-        wall_time_budget_s=180.0,
+        # Budget must cover sampling (n_samples exact calls) plus portfolio
+        # fitting; scale it with the per-call cost so larger N is not
+        # truncated mid-sweep.
+        wall_time_budget_s=max(180.0, 3.0 * sampling_s + 120.0),
         seed=0,
     )
 
