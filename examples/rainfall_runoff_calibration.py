@@ -206,6 +206,7 @@ def _signatures(discharge):
 @surrogate(
     version="v1",
     context_params=["precip", "temp"],
+    cache_dir="tmp_model_cache",
 )
 def flow_signatures(theta, precip, temp):
     """Hydrological signatures from a conceptual rainfall-runoff run.

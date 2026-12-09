@@ -108,6 +108,7 @@ def matern_covariance(
 @surrogate(
     version="v1",
     context_params=["locations", "values"],
+    cache_dir="tmp_model_cache",
 )
 def gp_log_likelihood(theta, locations, values):
     """Exact Gaussian marginal log-likelihood at log-scale hyperparameters.

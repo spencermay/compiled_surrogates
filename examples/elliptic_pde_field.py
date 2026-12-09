@@ -109,6 +109,7 @@ def build_context(refine: int = 5):
 @surrogate(
     version="v1",
     context_params=["basis", "boundary_dofs", "probe"],
+    cache_dir="tmp_model_cache",
 )
 def solve_field(theta, basis, boundary_dofs, probe):
     """Solve the Cookies elliptic PDE and return the field on a grid.

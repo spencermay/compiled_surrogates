@@ -1,6 +1,7 @@
 .venv/
 
 model_cache/
+tmp_model_cache/
 
 .kiro/
 
